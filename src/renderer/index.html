@@ -20,31 +20,27 @@
       z-index: 3; /* 描边/气泡在球（z-index 2）之上 */
     }
 
-    /* ================= 悬浮智能球（DOM，纯白玻璃体系） =================
+    /* ================= 悬浮智能球（iOS Liquid Glass 分层体系） =================
        定位：left/top=0 + margin 让元素中心对齐 (0,0)，transform 由 JS 每帧写。
-       三形态：ball（跟随圆球）/ capsule（语音胶囊）/ rect（指路透镜，JS 设尺寸）。 */
+       三形态：ball（跟随星芒）/ capsule（语音胶囊）/ rect（指路透镜，JS 设尺寸）。
+
+       玻璃分层（移植 rdev/liquid-glass-react 分层 + shuding/liquid-glass 折射内核）：
+       .glass-body  backdrop 折射体：lg-cursor.js 挂 SVG 位移滤镜 + 磨砂链
+                     （blur/contrast/brightness/saturate），透过玻璃看到的是
+                     窗口背后真实屏幕内容的折射 —— Electron 透明窗口的天然优势。
+       ::after/::before  specular 双环：mask XOR 挖空环 + 白渐变，screen/overlay
+                     双混合叠出 iOS 玻璃的镜面高光边。
+       #spark       星芒本体（Gemini Magic Point 四角星曲线，矢量顶层）。
+    */
     #orb {
       position: fixed;
       left: 0;
       top: 0;
-      width: calc(var(--orb-d, 14px));
-      height: calc(var(--orb-d, 14px));
-      margin-left: calc(var(--orb-d, 14px) / -2);
-      margin-top: calc(var(--orb-d, 14px) / -2);
-      border-radius: 50%;
-      /* 纯白玻璃体：白到白的微妙渐变 + 蓝调冷高光 */
-      background:
-        radial-gradient(circle at 32% 26%, #FFFFFF 0%, rgba(255, 255, 255, 0.97) 34%, rgba(245, 249, 255, 0.93) 62%, rgba(228, 238, 252, 0.88) 100%);
-      backdrop-filter: blur(10px) saturate(1.15);
-      -webkit-backdrop-filter: blur(10px) saturate(1.15);
-      border: 1px solid rgba(255, 255, 255, 0.85);
-      box-shadow:
-        0 0 18px rgba(160, 190, 235, 0.45),
-        0 6px 16px rgba(40, 60, 100, 0.18),
-        inset 0 2px 6px rgba(255, 255, 255, 0.9),
-        inset 0 -8px 14px rgba(200, 218, 245, 0.35);
-      filter: url(#glass-distortion);
-      overflow: hidden;
+      width: calc(var(--orb-d, 22px));
+      height: calc(var(--orb-d, 22px));
+      margin-left: calc(var(--orb-d, 22px) / -2);
+      margin-top: calc(var(--orb-d, 22px) / -2);
+      border-radius: 50%; /* JS 按形态改写（ball 50% / capsule 22px / rect 12px）；glass-body 靠 inherit 成形 */
       transition:
         width 0.35s cubic-bezier(0.22, 1, 0.36, 1),
         height 0.35s cubic-bezier(0.22, 1, 0.36, 1),
@@ -53,51 +49,114 @@
       pointer-events: none;
       z-index: 2;
     }
-    #orb::after {
-      /* 顶部月牙高光（纯白体系的主高光） */
-      content: '';
+    /* ---- 折射背景实层：主进程截屏喂图（同 panel 玻璃机制）。
+       透明窗口里 backdrop-filter 采不到桌面（Chromium 只采本页合成树），
+       真磨砂/折射必须由实层承载：球态纯磨砂，胶囊态叠 LiquidGlass 折射链 ---- */
+    .backdrop {
       position: absolute;
-      left: 14%;
-      top: 6%;
-      width: 46%;
-      height: 34%;
-      border-radius: 50%;
-      background: radial-gradient(ellipse at center, rgba(255, 255, 255, 1) 0%, rgba(255, 255, 255, 0) 72%);
+      inset: 0;
+      border-radius: inherit;
+      background-repeat: no-repeat;
       pointer-events: none;
     }
-    /* 胶囊态（语音）：高光改为左侧竖条 */
-    #orb.capsule::after {
-      left: 5%;
-      top: 18%;
-      width: 14%;
-      height: 64%;
-      border-radius: 50%;
+    /* ---- 折射玻璃体（背景实层由 JS 喂截屏 + 挂滤镜；orb/气泡共用） ---- */
+    .glass-body {
+      position: absolute;
+      inset: 0;
+      border-radius: inherit;
+      overflow: hidden;
+      background: rgba(255, 255, 255, 0.2); /* iOS 透白染色 */
+      box-shadow:
+        0 8px 24px rgba(40, 60, 100, 0.28),
+        0 1px 4px rgba(0, 0, 0, 0.12),
+        inset 0 1px 3px rgba(255, 255, 255, 0.35),
+        inset 0 -1px 4px rgba(0, 0, 0, 0.06);
+      pointer-events: none;
     }
-    /* 指路透镜态：中心全透 + 边缘白折射环 —— 关键：磨砂只留在边缘，中心不挡教学内容 */
+    /* specular 环 1（screen 混合）：挖空环 + 135° 白渐变 —— iOS 玻璃的镜面边 */
+    .glass-body::after {
+      content: '';
+      position: absolute;
+      inset: 0;
+      border-radius: inherit;
+      padding: 1.5px;
+      -webkit-mask: linear-gradient(#000 0 0) content-box, linear-gradient(#000 0 0);
+      -webkit-mask-composite: xor;
+      background: linear-gradient(135deg,
+        rgba(255, 255, 255, 0) 0%,
+        rgba(255, 255, 255, 0.28) 40%,
+        rgba(255, 255, 255, 0.55) 70%,
+        rgba(255, 255, 255, 0) 100%);
+      mix-blend-mode: screen;
+      opacity: 0.75;
+      pointer-events: none;
+    }
+    /* specular 环 2（overlay 混合，更强）：rdev Border layer 2 */
+    .glass-body::before {
+      content: '';
+      position: absolute;
+      inset: 0;
+      border-radius: inherit;
+      padding: 1.5px;
+      -webkit-mask: linear-gradient(#000 0 0) content-box, linear-gradient(#000 0 0);
+      -webkit-mask-composite: xor;
+      background: linear-gradient(135deg,
+        rgba(255, 255, 255, 0) 0%,
+        rgba(255, 255, 255, 0.45) 40%,
+        rgba(255, 255, 255, 0.75) 70%,
+        rgba(255, 255, 255, 0) 100%);
+      mix-blend-mode: overlay;
+      opacity: 0.5;
+      pointer-events: none;
+    }
+    /* ---- 星芒（ball 态顶层）：待机 3s 呼吸；忙态缓旋 ---- */
+    #spark {
+      display: block;
+      position: absolute;
+      inset: 0;
+      opacity: 1;
+      transition: opacity 0.3s ease;
+      animation: spark-breathe 3s ease-in-out infinite;
+      filter: drop-shadow(0 1px 3px rgba(40, 60, 100, 0.35));
+    }
+    #orb.busy #spark { animation: spark-spin 2.6s linear infinite; }
+    #orb.capsule #spark,
+    #orb.rect #spark { opacity: 0; animation: none; }
+    @keyframes spark-breathe {
+      0%, 100% { transform: scale(0.93); opacity: 0.85; }
+      50% { transform: scale(1); opacity: 1; }
+    }
+    @keyframes spark-spin { to { transform: rotate(360deg); } }
+    /* ---- 胶囊态（语音）：玻璃体拉伸成胶囊 + 音量光环 ---- */
+    #orb.capsule .glass-body {
+      border-radius: 22px;
+      background: rgba(255, 255, 255, 0.1);
+    }
+    #orb.capsule {
+      border-radius: 22px;
+      /* 音量光环双层：外圈随音量膨胀，内圈随音量提亮 */
+      box-shadow:
+        0 0 calc(4px + var(--vol, 0) * 26px) rgba(150, 180, 225, calc(0.18 + var(--vol, 0) * 0.32)),
+        0 0 9px rgba(160, 190, 235, calc(0.15 + var(--vol, 0) * 0.5));
+    }
+    /* 指路透镜态：「纯透明镜片」——中心零模糊零折射零染色（真实桌面像素级直透，
+       目标 100% 清晰），玻璃性格只在边缘：specular 镜面环 + 白描边环负责「指」 */
     #orb.rect {
-      background:
-        radial-gradient(circle,
-          rgba(255, 255, 255, 0) 0%,
-          rgba(255, 255, 255, 0) 55%,
-          rgba(255, 255, 255, 0.55) 82%,
-          rgba(255, 255, 255, 0.9) 100%);
-      backdrop-filter: none;
-      -webkit-backdrop-filter: none;
-      filter: url(#lens-distortion);
       border: 1.5px solid rgba(255, 255, 255, 0.95);
       box-shadow:
         0 0 0 1px rgba(255, 255, 255, 0.4),
         0 0 24px rgba(255, 255, 255, 0.35),
         0 4px 14px rgba(40, 60, 100, 0.16);
     }
-    #orb.rect::after {
-      display: none; /* 透镜态不要内部高光 */
-    }
+    #orb.rect .glass-body { background: transparent; }
     #wave {
       display: block;
+      position: absolute;
+      inset: 0;
       width: 100%;
       height: 100%;
       pointer-events: none;
+      z-index: 2;
     }
     /* 胶囊态：声波只占上半，下半是识别文本 */
     #orb.capsule #wave {
@@ -120,30 +179,100 @@
       text-align: center;
       font-family: "Microsoft YaHei", "Segoe UI", sans-serif;
       pointer-events: none;
+      z-index: 3;
     }
     #orb.capsule #stt { display: block; }
+
+    /* ================= 指路/思考文字气泡（玻璃 DOM；原 canvas 绘制已废） ================= */
+    #bubble, #thinkbubble {
+      position: fixed;
+      left: 0;
+      top: 0;
+      display: none;
+      border-radius: 12px;
+      z-index: 4;
+      pointer-events: none;
+      font-family: "Microsoft YaHei", "Segoe UI", sans-serif;
+      will-change: transform;
+    }
+    #bubble {
+      padding: 9px 14px;
+      font-size: 15px;
+      font-weight: 500;
+      color: #3F3F46;
+      white-space: nowrap;
+      text-shadow: 0 1px 2px rgba(255, 255, 255, 0.55);
+    }
+    #bubble .btxt { position: relative; z-index: 2; }
+    /* 逐词浮现（打字机节奏）：词 span 阶梯淡入 56ms/词、单词 0.18s 缓出；
+       只动 opacity/transform 不动布局 → 气泡测量/折射链/背板不受影响 */
+    #bubble .btxt .bw {
+      display: inline-block;
+      opacity: 0;
+      transform: translateY(2px);
+      animation: bw-in .18s ease-out forwards;
+    }
+    @keyframes bw-in { to { opacity: 1; transform: none; } }
+    #thinkbubble {
+      align-items: center;
+      gap: 10px;
+      padding: 8px 14px;
+      font-size: 12px;
+      color: #5A6982;
+      text-shadow: 0 1px 2px rgba(255, 255, 255, 0.55);
+    }
+    #thinkbubble .dots { position: relative; z-index: 2; display: flex; gap: 5px; }
+    #thinkbubble .dots i {
+      width: 6px; height: 6px; border-radius: 50%;
+      background: #7C93B8;
+      animation: think-dot 1.2s ease-in-out infinite;
+    }
+    #thinkbubble .dots i:nth-child(2) { animation-delay: 0.18s; }
+    #thinkbubble .dots i:nth-child(3) { animation-delay: 0.36s; }
+    @keyframes think-dot {
+      0%, 100% { opacity: 0.25; transform: translateY(0); }
+      50% { opacity: 1; transform: translateY(-3px); }
+    }
+    #thinkbubble .btxt { position: relative; z-index: 2; }
   </style>
 </head>
 <body>
-  <!-- 玻璃折射 SVG 滤镜（隐藏） -->
-  <svg width="0" height="0" style="position:absolute" aria-hidden="true">
-    <!-- 球/胶囊：整体轻微液态扭曲 -->
-    <filter id="glass-distortion" x="-20%" y="-20%" width="140%" height="140%">
-      <feTurbulence type="fractalNoise" baseFrequency="0.012 0.02" numOctaves="2" seed="3" result="noise" />
-      <feDisplacementMap in="SourceGraphic" in2="noise" scale="5" xChannelSelector="R" yChannelSelector="G" />
-    </filter>
-    <!-- 指路透镜：边缘强折射环（径向湍流：低频 → 边缘位移大） -->
-    <filter id="lens-distortion" x="-8%" y="-8%" width="116%" height="116%">
-      <feTurbulence type="turbulence" baseFrequency="0.9 0.9" numOctaves="1" seed="7" result="edge-noise" />
-      <feDisplacementMap in="SourceGraphic" in2="edge-noise" scale="8" xChannelSelector="R" yChannelSelector="G" />
-    </filter>
-  </svg>
-
-  <!-- 悬浮球（内部 canvas 画声波 + 语音识别文本） -->
-  <div id="orb"><canvas id="wave"></canvas><div id="stt"></div></div>
-  <!-- 指路层：高亮圈 / 气泡 / 思考三点 -->
+  <!-- 悬浮球（iOS 液态玻璃：截屏实层折射 + specular 双环 + 星芒 + 声波 + 识别文本） -->
+  <div id="orb">
+    <div class="glass-body"><div class="backdrop"></div></div>
+    <svg id="spark" viewBox="0 0 52 52" aria-hidden="true">
+      <defs>
+        <!-- 白玻璃材质：冷调高光 → 暖调尾部（玻璃对光的微妙色散，不破坏纯白体系） -->
+        <radialGradient id="sparkFill" cx="35%" cy="28%" r="85%">
+          <stop offset="0%" stop-color="#FFFFFF" />
+          <stop offset="45%" stop-color="rgba(248, 251, 255, 0.97)" />
+          <stop offset="75%" stop-color="rgba(233, 241, 252, 0.93)" />
+          <stop offset="100%" stop-color="rgba(222, 234, 250, 0.9)" />
+        </radialGradient>
+        <!-- 星芒内部高光：左上白核向外淡出 -->
+        <radialGradient id="sparkGlow" cx="38%" cy="30%" r="62%">
+          <stop offset="0%" stop-color="rgba(255, 255, 255, 0.95)" />
+          <stop offset="70%" stop-color="rgba(255, 255, 255, 0)" />
+        </radialGradient>
+      </defs>
+      <!-- Gemini 四角星曲线（ Magic Point 同源形态，玻璃化重绘） -->
+      <path d="M23.554 41.2204C24.92 44.3354 25.603 47.6638 25.603 51.2055C25.603 47.6638 26.264 44.3354 27.587 41.2204C28.952 38.1054 30.787 35.3958 33.091 33.0916C35.396 30.7873 38.105 28.9738 41.22 27.651C44.335 26.2855 47.664 25.6028 51.205 25.6028C47.664 25.6028 44.335 24.9414 41.22 23.6185C38.105 22.2531 35.396 20.4182 33.091 18.114C30.787 15.8097 28.952 13.1001 27.587 9.98507C26.264 6.87007 25.603 3.54171 25.603 0C25.603 3.54171 24.92 6.87007 23.554 9.98507C22.232 13.1001 20.418 15.8097 18.114 18.114C15.81 20.4182 13.1 22.2531 9.985 23.6185C6.87 24.9414 3.542 25.6028 0 25.6028C3.542 25.6028 6.87 26.2855 9.985 27.651C13.1 28.9738 15.81 30.7873 18.114 33.0916C20.418 35.3958 22.232 38.1054 23.554 41.2204Z"
+            fill="url(#sparkFill)" stroke="rgba(124, 147, 184, 0.5)" stroke-width="1.1" />
+      <path d="M23.554 41.2204C24.92 44.3354 25.603 47.6638 25.603 51.2055C25.603 47.6638 26.264 44.3354 27.587 41.2204C28.952 38.1054 30.787 35.3958 33.091 33.0916C35.396 30.7873 38.105 28.9738 41.22 27.651C44.335 26.2855 47.664 25.6028 51.205 25.6028C47.664 25.6028 44.335 24.9414 41.22 23.6185C38.105 22.2531 35.396 20.4182 33.091 18.114C30.787 15.8097 28.952 13.1001 27.587 9.98507C26.264 6.87007 25.603 3.54171 25.603 0C25.603 3.54171 24.92 6.87007 23.554 9.98507C22.232 13.1001 20.418 15.8097 18.114 18.114C15.81 20.4182 13.1 22.2531 9.985 23.6185C6.87 24.9414 3.542 25.6028 0 25.6028C3.542 25.6028 6.87 26.2855 9.985 27.651C13.1 28.9738 15.81 30.7873 18.114 33.0916C20.418 35.3958 22.232 38.1054 23.554 41.2204Z"
+            fill="url(#sparkGlow)" />
+    </svg>
+    <canvas id="wave"></canvas>
+    <div id="stt"></div>
+  </div>
+  <!-- 指路层：用户画圈笔迹（气泡已迁玻璃 DOM） -->
   <canvas id="stage"></canvas>
 
+  <!-- 指路文字气泡（玻璃 DOM：磨砂+折射+镜面环；贴鼠标右下/圈上方，随帧跟随） -->
+  <div id="bubble"><div class="glass-body"><div class="backdrop"></div></div><span class="btxt"></span></div>
+  <!-- 思考气泡（玻璃 DOM：三点跳动 + 可选文字，悬在精灵上方） -->
+  <div id="thinkbubble"><div class="glass-body"><div class="backdrop"></div></div><span class="dots"><i></i><i></i><i></i></span><span class="btxt"></span></div>
+
+  <script src="./liquid-glass.js"></script>
   <script src="./renderer.js"></script>
 </body>
 </html>

@@ -10,12 +10,13 @@ import { textPolish, pasteFromClipboard, setAutoReplace, isPolishIntent, extract
 import { consumeReplaceAction, cancelReplaceAction } from './textcard';
 import { isTildeDown } from './win-keys';
 import { installMouseTrail, uninstallMouseTrail } from './win-mouse';
-import { handleTrail, tryLasso, clearLasso } from './lasso';
+import { tryLasso, clearLasso, finishStroke } from './lasso';
+import { startPointerRide, stopPointerRide } from './pointerRide';
 import { runDshTask, isWorkTaskIntent, cancelBgTask, removeBgTask, clearDoneBgTasks, viewBgTaskResult, cancelAllBgTasks } from './dshRunner';
 import { saveHotwords } from './hotwords';
 import { createTaskStrip, setTaskstripHandlers, showTaskStrip, destroyTaskStrip } from './taskstrip';
 import { ensureEyeService, closeEyeService, localEyeEnabled } from './localEye';
-import { warmupCapture } from './screenshot';
+import { warmupCapture, captureScreen } from './screenshot';
 import { transcribe } from './asr';
 import { initTray, setTrayBusy } from './tray';
 import { createBoard, toggleBoard, showBoard, destroyBoard, startBoardReminderLoop } from './board';
@@ -89,6 +90,7 @@ app.whenReady().then(() => {
   // （后台任务取消走任务条列表，避免误触丢活）
   globalShortcut.register('Escape', () => {
     clearLasso('Esc');
+    stopPointerRide(); // 语音态中途退出：停采集并清理墨迹
     brain.cancel();
   });
   // 连续引导："我做完了这一步，继续"（Clicky 的语音入口等价物：全局可用）
@@ -110,31 +112,43 @@ app.whenReady().then(() => {
   let lastTildeTap = 0;      // 上一次短按松开的时间戳（双击判定用）
   const DOUBLE_TAP_MS = 400; // 双击判定窗口
   const startTildeWatch = (): void => {
-    if (tildeWatch) return;
+    if (tildeWatch) return; // 按住期间的热键自动重复触发：全吞掉
     tildeWatch = true;
     const LONG_PRESS_MS = 450;
     const start = Date.now();
+    let longFired = false; // 长按已触发：等物理松开才复位
     const timer = setInterval(() => {
-      const elapsed = Date.now() - start;
-      if (elapsed >= LONG_PRESS_MS) {
-        clearInterval(timer);
-        tildeWatch = false;
-        lastTildeTap = 0; // 长按中断双击序列
-        brain.invokeTyping(); // 长按：直达打字（不等松开，反馈即时）
-      } else if (!isTildeDown()) {
-        clearInterval(timer);
-        tildeWatch = false;
-        const now = Date.now();
-        if (now - lastTildeTap <= DOUBLE_TAP_MS) {
-          // 双击：第一击已触发语音态，先让渲染层取消录音，再走下一步引导
-          lastTildeTap = 0;
-          fs.appendFileSync(logFile, '[hotkey] ~ double-tap → nextStep\n');
-          sendCommand({ type: 'dblNext' });
-          void brain.nextStep();
-        } else {
-          lastTildeTap = now;
-          sendCommand({ type: 'toggleVoice' }); // 单击：语音胶囊
+      if (!longFired) {
+        const elapsed = Date.now() - start;
+        if (elapsed >= LONG_PRESS_MS) {
+          longFired = true;
+          lastTildeTap = 0; // 长按中断双击序列
+          brain.invokeTyping(); // 长按：直达打字（不等松开，反馈即时）
+          // 不清 timer 也不复位 tildeWatch：键仍按着，自动重复会立刻重起 watch，
+          // 松开时被误判为单击 → 语音胶囊与打字卡同屏（本竞态根因）。保持占用直到松开。
+        } else if (!isTildeDown()) {
+          clearInterval(timer);
+          tildeWatch = false;
+          const now = Date.now();
+          if (now - lastTildeTap <= DOUBLE_TAP_MS) {
+            // 双击：第一击已触发语音态，先让渲染层取消录音，再走下一步引导
+            lastTildeTap = 0;
+            fs.appendFileSync(logFile, '[hotkey] ~ double-tap → nextStep\n');
+            stopPointerRide(); // 双击取消语音：停采集清理墨迹
+            sendCommand({ type: 'dblNext' });
+            void brain.nextStep();
+          } else {
+            lastTildeTap = now;
+            // 圈画功能停用（用户指令 2026-11-12）：采集器不启动，语音/胶囊/ASR 全链路不受影响。
+            // 恢复方式：设环境变量 CURSORMIND_LASSO=1 重启（代码与判定全保留）。
+            if (process.env.CURSORMIND_LASSO === '1') startPointerRide();
+            sendCommand({ type: 'toggleVoice' }); // 单击：语音胶囊
+          }
         }
+      } else if (!isTildeDown()) {
+        // 长按已触发，等物理松开：复位判定状态，本次按压周期干净收尾
+        clearInterval(timer);
+        tildeWatch = false;
       }
     }, 25);
   };
@@ -301,6 +315,7 @@ app.whenReady().then(() => {
     setTrayBusy(true, '识别语音');
     const [text, err] = await transcribe(dataUrl);
     setTrayBusy(false);
+    stopPointerRide(); // 识别完成 = 语音回合结束：停采集（已收笔的圈不受影响）
     sendCommand({ type: 'asrResult', text: text || '' });
     fs.appendFileSync(logFile, '[asr] ' + (text ? 'OK: ' + text.slice(0, 60) : 'FAILED: ' + (err || 'unknown')) + '\n');
   });
@@ -308,6 +323,22 @@ app.whenReady().then(() => {
   ipcMain.on('sprite:ready', () => {
     // 渲染进程就绪
     fs.appendFileSync(logFile, '[renderer] sprite:ready\n');
+  });
+  // 灵球玻璃背景实层：渲染层进入胶囊/球态时请求一次桌面截屏
+  // （透明窗口 backdrop-filter 采不到桌面，磨砂/折射必须由截屏实层承载——同 panel 机制）
+  ipcMain.handle('orb:capture-backdrop', async () => {
+    try {
+      const shot = await captureScreen();
+      return shot ? shot.dataUrl : '';
+    } catch {
+      return '';
+    }
+  });
+  // 圈选 2.0：渲染层 dwell 收笔上报（成功 → 暂存轨迹；失败 → renderer 自行渐隐，无需上报）
+  ipcMain.on('sprite:strokeFinish', (_e: Electron.IpcMainEvent, points: unknown) => {
+    if (Array.isArray(points)) {
+      finishStroke(points as Array<{ x: number; y: number }>);
+    }
   });
   // 渲染层错误上报 → 同步落盘（renderer.js 无 Node 环境，只能走 IPC）
   ipcMain.on('sprite:error', (_e: Electron.IpcMainEvent, msg: unknown) => {
@@ -369,27 +400,11 @@ app.whenReady().then(() => {
     });
   }, 1500);
 
-  // 圈画功能（鼠标画圈识别）：已按用户要求默认停用。
-  // 恢复方式：启动环境变量 CURSORMIND_LASSO=1（代码与手势判定保留，随时可开）。
-  if (process.env.CURSORMIND_LASSO === '1') {
-    let mouseOk = false;
-    try {
-      mouseOk = installMouseTrail(handleTrail);
-    } catch (e) {
-      fs.appendFileSync(logFile, '[mouse] 安装异常: ' + (e instanceof Error ? (e.stack || e.message) : String(e)) + '\n');
-    }
-    fs.appendFileSync(logFile, '[mouse] 轨迹钩子 ' + (mouseOk ? '安装成功' : '安装失败') + '\n');
-    // 失败必须用户可见（启动时球在跟随态气泡不显示——用系统通知，heyClicky "失败如实说"）
-    if (!mouseOk) {
-      try {
-        if (Notification.isSupported()) {
-          new Notification({ title: '灵标', body: '画圈功能不可用：鼠标钩子安装失败（其余功能不受影响）' }).show();
-        }
-      } catch { /* 通知失败不影响启动 */ }
-    }
-  } else {
-    fs.appendFileSync(logFile, '[mouse] 圈画功能已停用（CURSORMIND_LASSO 未开启）\n');
-  }
+  // 圈选 2.0：旧鼠标钩子方案（CURSORMIND_LASSO 环境变量 + installMouseTrail）已由
+  // pointerRide 纯轮询采集替代（任务书 §2：钩子干扰普通拖动是 v1 停用根因，新方案零干扰默认启用）。
+  // uninstallMouseTrail 保留在 will-quit：防旧配置机器上钩子残留。
+
+  // 截图预热：启动即空跑一次捕获，把 GPU 通道与 JPEG 编码路径热起来（对标 heyClicky DXGI prewarm）
 });
 
 app.on('will-quit', () => {

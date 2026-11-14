@@ -14,6 +14,10 @@ contextBridge.exposeInMainWorld('cursormind', {
   onCursor(cb: (p: { x: number; y: number }) => void): void {
     ipcRenderer.on('cursor', (_e, p) => cb(p));
   },
+  /** 灵球玻璃背景实层：请求一次桌面截屏（dataUrl；透明窗口磨砂/折射用，同 panel 机制） */
+  captureBackdrop(): Promise<string> {
+    return ipcRenderer.invoke('orb:capture-backdrop');
+  },
   /** 语音胶囊态识别完成后提交问题（走 Agent 链路） */
   submitVoice(text: string): void {
     ipcRenderer.send('sprite:voice', text);
@@ -21,6 +25,10 @@ contextBridge.exposeInMainWorld('cursormind', {
   /** 录音数据送主进程识别（百炼 qwen3-asr-flash） */
   sendAsrAudio(dataUrl: string): void {
     ipcRenderer.send('sprite:asr', dataUrl);
+  },
+  /** 圈选 2.0：dwell 收笔成功 → 主进程暂存轨迹（提问时才合成带墨截图） */
+  strokeFinish(points: Array<{ x: number; y: number }>): void {
+    ipcRenderer.send('sprite:strokeFinish', points);
   },
 
   // —— 提问/设置 dock ——

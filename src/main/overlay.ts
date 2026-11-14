@@ -74,11 +74,19 @@ function startCursorPolling(): void {
     if (!win || win.isDestroyed()) return;
     try {
       const p = screen.getCursorScreenPoint();
+      // 鼠标喂点钩子（语音圈选轨迹收集用；由 index.ts 注入，避免 overlay↔lasso 循环依赖）
+      if (cursorHook) cursorHook(p.x, p.y);
       win.webContents.send('cursor', { x: p.x, y: p.y });
     } catch {
       // 忽略瞬时错误，下一拍重试
     }
   }, 16);
+}
+
+/** 注入/移除全局鼠标喂点钩子（index.ts 启动时挂 lasso.feedVoiceCursor） */
+let cursorHook: ((x: number, y: number) => void) | null = null;
+export function setCursorHook(fn: ((x: number, y: number) => void) | null): void {
+  cursorHook = fn;
 }
 
 function stopCursorPolling(): void {

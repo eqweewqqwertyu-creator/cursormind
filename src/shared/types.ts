@@ -53,8 +53,12 @@ export type SpriteCommand =
   | { type: 'envFrame'; dataUrl: string; w: number; h: number }
   // 语音胶囊态切换（~ 键短按；长按为打字，走 invokeTyping）
   | { type: 'toggleVoice' }
+  // 中止语音胶囊（不提交）：进入打字/面板前撤下录音态，防语音与打字模式同屏
+  | { type: 'voiceAbort' }
   // ~ 键双击：取消语音态并进入「引导下一步」（等价 Ctrl+Alt+N）
   | { type: 'dblNext' }
+  // 回到跟随态：球贴鼠标右下角（打字卡等输入场景使用，鼠标伴侣不离手）
+  | { type: 'follow' }
   // 球可见性（设置面板「灵标球」开关）：隐藏跟随球，指令/指路/语音链路保留
   | { type: 'setOrbVisible'; visible: boolean }
   // 语音识别结果（百炼 qwen3-asr-flash，主进程回推）
@@ -62,7 +66,16 @@ export type SpriteCommand =
   // 鼠标画圈：圈选激活（橙色笔迹 + 圈住区域；60s 有效，问答/超时/Esc 清除）
   | { type: 'lasso'; rect: Rect; points: Array<{ x: number; y: number }>; bubble?: string }
   // 圈选清除
-  | { type: 'lassoClear' };
+  | { type: 'lassoClear' }
+  // ---- 圈选 2.0（复刻 heyClicky：dwell 收笔 + 模型看图判定） ----
+  // 采集器发点（pointerRide → renderer，仅语音态激活期间）
+  | { type: 'pointerRidePoint'; point: { x: number; y: number; t: number } }
+  // 采集器停止：终段清理墨迹
+  | { type: 'pointerRideStop' }
+  // 收笔失败：非闭合墨迹渐隐丢弃（renderer dwell 判定后上报）
+  | { type: 'strokeFade' }
+  // 收笔成功：renderer dwell + 闭合粗检通过 → 主进程暂存轨迹（提问时才合成截图）
+  | { type: 'strokeFinish'; points: Array<{ x: number; y: number }> };
 
 // 用户动作（适配器 → 主进程）
 export interface UserAction {

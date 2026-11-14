@@ -3,6 +3,7 @@ import { showPanel, hidePanel, collapsePanel, openSearchPanel } from './panel';
 import { Agent } from './agent';
 import { VlmLocator } from './vlm-locator';
 import { captureScreen } from './screenshot';
+import { stopPointerRide } from './pointerRide';
 import type { Feature } from '../shared/types';
 
 /**
@@ -23,6 +24,8 @@ export class Brain {
   /** 召唤：精灵飞入 + 弹出提问面板 */
   invoke(): void {
     this.agent.reset();
+    stopPointerRide(); // 撤胶囊同步停圈选采集并清理墨迹
+    sendCommand({ type: 'voiceAbort' }); // 若语音胶囊在录音：先撤下，防语音+面板同屏
     sendCommand({ type: 'flyIn', fromEdge: 'left' });
     showPanel();
   }
@@ -30,7 +33,9 @@ export class Brain {
   /** 长按 ~ ：召唤并直接展开提问输入框（打字模式） */
   invokeTyping(): void {
     this.agent.reset();
-    sendCommand({ type: 'flyIn', fromEdge: 'left' });
+    stopPointerRide(); // 撤胶囊同步停圈选采集并清理墨迹
+    sendCommand({ type: 'voiceAbort' }); // 若语音胶囊在录音：先撤下，防语音+打字卡同屏
+    sendCommand({ type: 'follow' }); // 打字时球继续贴鼠标右下角（打字卡就在鼠标旁，伴侣不离手）
     openSearchPanel();
   }
 

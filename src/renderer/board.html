@@ -9,7 +9,7 @@
     /* 卡片容器：圆角玻璃（与面板同源设计语言） */
     #card {
       position: fixed; inset: 0;
-      border-radius: 18px;
+      border-radius: 20px;
       background: linear-gradient(180deg, rgba(255,255,255,0.92), rgba(246,248,251,0.9));
       backdrop-filter: blur(18px) saturate(1.2);
       -webkit-backdrop-filter: blur(18px) saturate(1.2);
@@ -35,9 +35,11 @@
       flex: 1; font-size: 14px; color: #3F3F46; font-weight: 600;
       display: flex; align-items: center; gap: 8px; white-space: nowrap; overflow: hidden;
     }
+    /* 玻璃星芒图标（与灵球同源形态，灰蓝交互色）：品牌呼应 Gemini Magic Point 式指针 */
     .title::before {
-      content: ''; width: 8px; height: 8px; border-radius: 3px;
-      background: linear-gradient(135deg, #F97316, #FB923C); flex: none;
+      content: '';
+      width: 14px; height: 14px; flex: none;
+      background: url("data:image/svg+xml;charset=utf-8,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 52 52'><path d='M23.554 41.2204C24.92 44.3354 25.603 47.6638 25.603 51.2055C25.603 47.6638 26.264 44.3354 27.587 41.2204C28.952 38.1054 30.787 35.3958 33.091 33.0916C35.396 30.7873 38.105 28.9738 41.22 27.651C44.335 26.2855 47.664 25.6028 51.205 25.6028C47.664 25.6028 44.335 24.9414 41.22 23.6185C38.105 22.2531 35.396 20.4182 33.091 18.114C30.787 15.8097 28.952 13.1001 27.587 9.98507C26.264 6.87007 25.603 3.54171 25.603 0C25.603 3.54171 24.92 6.87007 23.554 9.98507C22.232 13.1001 20.418 15.8097 18.114 18.114C15.81 20.4182 13.1 22.2531 9.985 23.6185C6.87 24.9414 3.542 25.6028 0 25.6028C3.542 25.6028 6.87 26.2855 9.985 27.651C13.1 28.9738 15.81 30.7873 18.114 33.0916C20.418 35.3958 22.232 38.1054 23.554 41.2204Z' fill='%237C93B8'/></svg>") center / contain no-repeat;
     }
     .hbtn {
       flex: none; width: 28px; height: 28px; border: none; border-radius: 8px;
@@ -110,7 +112,8 @@
     #addBtn:hover { background: #5A6982; }
     #addBtn:disabled { background: #CBD5E1; cursor: default; }
 
-    /* ---------- 停靠把手（docked 态：24×120 小条，仅抓手纹，不占整条高度） ---------- */
+    /* ---------- 停靠把手（docked 态：24×120 小条，仅抓手纹，不占整条高度） ----------
+       呼吸动画（3s opacity-pulse，Gemini control-tray 同节奏）：提示可展开但克制不打扰 */
     #dockbar {
       display: none;
       position: absolute; inset: 0;
@@ -122,6 +125,11 @@
       box-shadow: 0 4px 14px rgba(40,60,100,0.14);
       cursor: pointer;
       flex-direction: column; align-items: center; justify-content: center; gap: 7px;
+      animation: dock-breathe 3s ease-in-out infinite;
+    }
+    @keyframes dock-breathe {
+      0%, 100% { opacity: 0.82; }
+      50% { opacity: 1; }
     }
     #dockbar .grip {
       width: 15px; height: 3px; border-radius: 2px; background: rgba(124,147,184,0.75);
