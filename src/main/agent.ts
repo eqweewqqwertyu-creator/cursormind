@@ -1,11 +1,15 @@
+import { screen } from 'electron';
 import type { Rect } from '../shared/types';
 import { sendCommand } from './overlay';
 import { showReply } from './panel';
 import { speak } from './tts';
-import { captureScreen } from './screenshot';
+import { captureScreen, cropShot } from './screenshot';
 import { setTrayBusy } from './tray';
 import { parsePointing } from './point-protocol';
 import type { VlmLocator } from './vlm-locator';
+import { getForeground, listDesktopIcons } from './helper-client';
+import { parseLocateIntent, matchDesktopIcon, physicalRectToDip, foregroundRectToDip, formatDesktopAnswer } from './local-locate';
+import { getRecentForeground, getRecentShot } from './screenPrefetch';
 import { appendFileSync } from 'fs';
 import * as path from 'path';
 
@@ -14,13 +18,15 @@ function agentLog(msg: string): void {
   try { appendFileSync(logFile, '[agent] ' + msg + '\n'); } catch { /* 忽略 */ }
 }
 
-/** 长回答：显示在提问面板上方的回复条（不截断）；气泡只放一句短摘要；语音朗读全文 */
-function finalAnswer(text: string): void {
+/** 长回答：指路/讲解类（reply=true）→ 面板完整呈现（不截断）+ 短气泡；
+ *  纯问答（reply=false）→ 不弹面板，气泡承载更多字（防对话框与字幕同屏双 UI）。语音朗读全文。 */
+export function finalAnswer(text: string, opts?: { reply?: boolean }): void {
   const t = (text || '').trim();
   if (!t) return;
-  showReply(t);
+  const inPanel = !opts || opts.reply !== false;
+  if (inPanel) showReply(t);
   speak(t);
-  sendCommand({ type: 'bubble', text: truncate(t, 30) });
+  sendCommand({ type: 'bubble', text: truncate(t, inPanel ? 60 : 160) });
 }
 
 interface ToolDef {
@@ -84,8 +90,12 @@ export class Agent {
   private tools: ToolDef[];
   /** 单任务模型：新一轮开始时取消上一轮 */
   private generation = 0;
+  /** 快路径 seed 的 tool_call id 计数 */
+  private fastSeq = 0;
   /** 本轮截图（工具执行时可复用） */
   private currentShot: Awaited<ReturnType<typeof captureScreen>> = null;
+  /** 本轮是否真的调用过 locate（区分“纯问答”与“引导”） */
+  private didLocate = false;
 
   constructor(locator: VlmLocator) {
     this.locator = locator;
@@ -103,6 +113,7 @@ export class Agent {
     this.history = [];
     this.generation++; // 使旧循环失效
     this.currentShot = null;
+    this.didLocate = false;
   }
 
   /** 引导循环中（连续引导会话进行时） */
@@ -112,6 +123,8 @@ export class Agent {
 
   /** 连续引导：用户按 Ctrl+Alt+N，表示已完成上一步，继续指下一步 */
   async nextStep(): Promise<void> {
+    // 先作废旧轮次（含还在途的快路径定位）：防止旧答案在新一步开始后才返回并播报
+    this.generation++;
     if (!this.enabled) return;
     if (this.history.length === 0) {
       sendCommand({ type: 'bubble', text: '没有进行中的引导，先提问吧' });
@@ -121,17 +134,114 @@ export class Agent {
     await this.run('[用户已完成上一步，按了 Ctrl+Alt+N] 请看最新截图：确认上一步是否完成，然后继续指下一步，或宣布任务完成。');
   }
 
+  /**
+   * P0 本地快路径：桌面图标 LVM。
+   * 只处理明确「单目标在哪」的问法 + 前台是桌面；命中直接 flyTo + 话术 + seed，不调云端。
+   * 未命中/非桌面返回 false，由上层回落原 Agent。
+   */
+  async fastLocate(question: string): Promise<boolean> {
+    if (process.env.CURSORMIND_FAST_GUIDE === '0') return false;
+    if (process.env.CURSORMIND_LOCAL_LAYER === '0') return false;
+    const intent = parseLocateIntent(question);
+    if (!intent) return false;
+
+    // 轮次令牌：新问题/下一步会使其失效；过期后不再指路、也不再出声
+    const gen = ++this.generation;
+    const stale = (): boolean => gen !== this.generation;
+
+    // 面板打开后 GetForegroundWindow 会指向本应用：优先用预取时记录的前台窗口
+    let fg = getRecentForeground();
+    if (!fg) {
+      const cur = await getForeground();
+      if (cur && cur.pid !== process.pid) fg = cur;
+    }
+    if (stale()) { agentLog('快路径已过期（新轮次）'); return true; }
+
+    // 用户明确问桌面/桌面图标，但前台不是桌面：不要飞向被窗口遮挡的图标，先提示回桌面
+    if (/桌面/.test(question) && (!fg || !fg.isDesktop)) {
+      finalAnswer('先按 Win+D 回到桌面，再问我一次。');
+      return true;
+    }
+
+    // ① 桌面图标：本地 LVM，零模型
+    if (fg && fg.isDesktop) {
+      const icons = await listDesktopIcons();
+      if (stale()) { agentLog('快路径已过期（新轮次）'); return true; }
+      if (icons && icons.length > 0) {
+        const hit = matchDesktopIcon(intent.target, icons);
+        if (hit) {
+          const rect = physicalRectToDip(hit.icon);
+          if (rect) {
+            const answer = formatDesktopAnswer(hit.label, intent.target);
+            sendCommand({ type: 'flyTo', rect, bubble: truncate(hit.label, 30) });
+            finalAnswer(answer);
+            this.seedLocateStep(question, intent.target, rect, hit.label, answer);
+            agentLog('快路径桌面命中 "' + intent.target + '" → ' + hit.label +
+              ' ' + rect.x + ',' + rect.y + ' ' + rect.width + 'x' + rect.height);
+            return true;
+          }
+        }
+      }
+    }
+
+    // ② PS/未知应用纯图标：一次大 Qwen-VL，输入前台窗口裁剪图，跳过 DeepSeek 首轮
+    if (!this.locator.enabled) return false;
+    const shot = await getRecentShot(15_000);
+    if (stale()) { agentLog('快路径已过期（新轮次）'); return true; }
+    if (!shot) {
+      agentLog('快路径 Qwen 跳过：没有可复用的预取截图');
+      return false;
+    }
+    let qShot = shot;
+    if (fg && !fg.isDesktop && !fg.minimized && !fg.cloaked) {
+      const fgDip = foregroundRectToDip(fg);
+      if (fgDip) {
+        const cropped = cropShot(shot, fgDip, 16);
+        if (cropped) qShot = cropped;
+      }
+    }
+    const q = await this.locator.locateQuestion(question, qShot, {
+      target: intent.target,
+      windowTitle: fg ? fg.title : '',
+    });
+    if (stale()) { agentLog('快路径已过期（新轮次）'); return true; }
+    if (!q) {
+      agentLog('快路径 Qwen 未命中 "' + intent.target + '"');
+      return false;
+    }
+    const label = q.label || intent.target;
+    const primary = screen.getPrimaryDisplay().workAreaSize;
+    const areaRatio = (q.rect.width * q.rect.height) / Math.max(1, primary.width * primary.height);
+    if (areaRatio < 0.4) {
+      sendCommand({ type: 'flyTo', rect: q.rect, bubble: truncate(label, 30) });
+    } else {
+      sendCommand({
+        type: 'flyToPosition',
+        position: { x: q.rect.x + q.rect.width / 2, y: q.rect.y + q.rect.height / 2 },
+        bubble: truncate(label + '在这片', 30),
+      });
+    }
+    let answer = (q.hint || `这是「${label}」，点它即可。`).trim();
+    if (!/Ctrl\+Alt\+N/i.test(answer)) answer += ' 完成后按 Ctrl+Alt+N 继续。';
+    finalAnswer(answer);
+    this.seedLocateStep(question, intent.target, q.rect, label, answer);
+    agentLog('快路径 Qwen 命中 "' + intent.target + '" → ' + label +
+      ' ' + q.rect.x + ',' + q.rect.y + ' ' + q.rect.width + 'x' + q.rect.height +
+      ' model=' + q.model + ' ' + q.latencyMs + 'ms');
+    return true;
+  }
+
   /** ReAct 主循环：思考 → 调工具 → 观察 → 再思考（托盘同步置忙，暗示正在跑） */
-  async run(question: string): Promise<void> {
+  async run(question: string, opts?: { shot?: Awaited<ReturnType<typeof captureScreen>> }): Promise<void> {
     setTrayBusy(true);
     try {
-      await this.runLoop(question);
+      await this.runLoop(question, opts?.shot);
     } finally {
       setTrayBusy(false);
     }
   }
 
-  private async runLoop(question: string): Promise<void> {
+  private async runLoop(question: string, prefetched?: Awaited<ReturnType<typeof captureScreen>>): Promise<void> {
     if (!this.enabled) {
       sendCommand({ type: 'bubble', text: '未配置 DeepSeek API Key' });
       return;
@@ -139,6 +249,7 @@ export class Agent {
 
     const gen = ++this.generation; // 新一轮：旧循环全部失效
     const cancelled = (): boolean => gen !== this.generation;
+    this.didLocate = false;
 
     this.history.push({ role: 'user', content: question });
     this.trimHistory();
@@ -146,10 +257,10 @@ export class Agent {
     // 思考中反馈：提交即触发，让用户知道正在处理
     sendCommand({ type: 'thinking', text: '思考中' });
 
-    // 自动截图：让模型看到真实屏幕；尺寸写进文本，作为坐标系自描述
+    // 自动截图：优先复用输入阶段预取的 DIP 帧，省掉 0.6s 固定成本
     const tShot = Date.now();
-    const shot = await captureScreen();
-    agentLog('截图 ' + (Date.now() - tShot) + 'ms size=' + (shot ? shot.width + 'x' + shot.height : 'null'));
+    const shot = prefetched ?? (await captureScreen());
+    agentLog('截图 ' + (prefetched ? '(预取) ' : '') + (Date.now() - tShot) + 'ms size=' + (shot ? shot.width + 'x' + shot.height : 'null'));
     if (cancelled()) return; // 检查点：截图之后
     this.currentShot = shot;
     if (shot) {
@@ -192,14 +303,15 @@ export class Agent {
           if (tc.function.name === 'locate') {
             sendCommand({ type: 'thinking', text: '看屏幕找' });
           }
-          const result = await this.executeTool(tc.function.name, tc.function.arguments);
+          const result = await this.executeTool(tc.function.name, tc.function.arguments, cancelled);
           if (cancelled()) return; // 检查点：工具执行之后
           this.history.push({ role: 'tool', tool_call_id: tc.id, content: result });
         }
         continue;
       }
 
-      // 无工具调用 → 最终回答
+      // 无工具调用 → 最终回答（再检查一次：回答返回途中可能已被新轮次取消）
+      if (cancelled()) return;
       if (contentStr) {
         this.applyFinal(contentStr);
       }
@@ -214,8 +326,13 @@ export class Agent {
     agentLog('最终回答: ' + text.replace(/\s+/g, ' ').slice(0, 60));
     const parsed = parsePointing(text);
 
-    // POINT 粗指路（locate 失败时的兜底路径）
-    if (parsed.coordinate && this.currentShot) {
+    // POINT 粗指路（仅 locate 失败时的兜底路径）。
+    // locate 已成功时忽略模型附带的 [POINT:x,y]，否则 flyToPosition 会清掉 targetRect，
+    // 把精确的指路环换成一个小点——这正是“指引消失”的原因。
+    if (parsed.coordinate && this.didLocate) {
+      agentLog('locate 已成功，忽略模型附带的 POINT 粗指路，保留精确指路环');
+    }
+    if (parsed.coordinate && this.currentShot && !this.didLocate) {
       const shot = this.currentShot;
       const p = {
         x: (parsed.coordinate.x / shot.width) * shot.screenWidth,
@@ -229,12 +346,39 @@ export class Agent {
       });
     }
 
-    finalAnswer(parsed.spokenText);
-    // 历史存剥离标签后的文本（防污染）
+    finalAnswer(parsed.spokenText, { reply: this.didLocate }); // 指路成功 → 面板讲解；纯问答 → 只字幕
+    // 历史存剥离标签后的文本（防污染）；若上一轮以 tool 结束，必须补一条 assistant，
+    // 否则 nextStep 看不到上一轮最终话术（旧逻辑只改已有 assistant，locate 后最后是 tool → 丢失）。
     const last = this.history[this.history.length - 1];
-    if (last && last.role === 'assistant' && typeof last.content === 'string') {
+    if (last && last.role === 'assistant' && !last.tool_calls && typeof last.content === 'string') {
       last.content = parsed.spokenText;
+    } else {
+      this.history.push({ role: 'assistant', content: parsed.spokenText });
     }
+  }
+
+  /** 快路径成功后写入引导历史，保证 Ctrl+Alt+N / 双击 ~ 的 nextStep 有上下文。
+   *  序列必须合法：user → assistant(tool_calls locate) → tool → assistant(final)。 */
+  seedLocateStep(question: string, target: string, rect: Rect, label: string | null, answer: string): void {
+    const id = 'fast_' + (++this.fastSeq);
+    this.history.push({ role: 'user', content: question });
+    this.history.push({
+      role: 'assistant',
+      content: null,
+      tool_calls: [{
+        id,
+        type: 'function',
+        function: { name: 'locate', arguments: JSON.stringify({ target }) },
+      }],
+    });
+    this.history.push({
+      role: 'tool',
+      tool_call_id: id,
+      content: `FOUND: 已定位 "${label || target}"，bbox=${Math.round(rect.x)},${Math.round(rect.y)},${Math.round(rect.width)}x${Math.round(rect.height)}。精灵已圈住它，你的回答只需说明这是什么、下一步怎么操作。`,
+    });
+    this.history.push({ role: 'assistant', content: answer });
+    agentLog('快路径 seed: ' + target + ' → ' + Math.round(rect.width) + 'x' + Math.round(rect.height));
+    this.trimHistory();
   }
 
   /** 历史裁剪：多轮教学后 history 超限。切点必须落在「轮次边界」（user 消息开头），
@@ -289,7 +433,7 @@ export class Agent {
     }
   }
 
-  private async executeTool(name: string, argsStr: string): Promise<string> {
+  private async executeTool(name: string, argsStr: string, cancelled: () => boolean): Promise<string> {
     let args: Record<string, unknown> = {};
     try {
       args = JSON.parse(argsStr || '{}');
@@ -299,9 +443,10 @@ export class Agent {
     try {
       switch (name) {
         case 'locate':
-          return await this.toolLocate(String(args.target || ''));
+          return await this.toolLocate(String(args.target || ''), cancelled);
         case 'answer':
-          finalAnswer(String(args.text || ''));
+          if (cancelled()) return 'CANCELLED';
+          finalAnswer(String(args.text || ''), { reply: false }); // answer 工具 = 不指路场景：只走字幕
           return 'ok';
         default:
           return '未知工具: ' + name;
@@ -311,15 +456,17 @@ export class Agent {
     }
   }
 
-  /** 视觉定位：调 Qwen3-VL 拿 bbox → 精灵精确指路 */
-  private async toolLocate(target: string): Promise<string> {
+  /** 视觉定位：调 Qwen3.8-Max 拿 bbox → 精灵精确指路 */
+  private async toolLocate(target: string, cancelled: () => boolean): Promise<string> {
     if (!target) return '缺少 target 参数';
     if (!this.locator.enabled) return 'LOCATOR_UNAVAILABLE: 视觉定位模型未配置（QWEN_API_KEY），请用文字描述位置';
     if (!this.currentShot) return 'LOCATOR_UNAVAILABLE: 本轮没有截图，请用文字描述位置';
 
     const result = await this.locator.locate(target, this.currentShot);
+    if (cancelled()) return 'CANCELLED'; // 定位途中已进入新轮次：不再指路
     if (!result) return 'NOT_FOUND: 截图里没找到该元素。请如实用文字描述它的大致位置（如"在屏幕左上角导航栏"），或用文末 [POINT:x,y:标签] 粗指。';
 
+    this.didLocate = true;
     // 指路：小目标画框，大目标只飞中心
     const { rect, label } = result;
     const area = rect.width * rect.height;
@@ -353,7 +500,7 @@ function buildTools(): ToolDef[] {
       function: {
         name: 'locate',
         description:
-          '可选增强：调用专职视觉模型在当前截图中给出精确边界框（适合小图标、密集控件、你没把握的位置）。目标在截图中清晰可见时不必调用，直接给 [POINT:x,y:标签] 更快。',
+          '屏幕元素定位必调：用户问「X在哪 / 怎么找到 X / 哪个是 X」时，先调用它拿到精确边界框，精灵会飞过去圈住目标。不要自己估坐标；只有它返回 NOT_FOUND 时才用 [POINT:x,y:标签] 兜底。',
         parameters: {
           type: 'object',
           properties: {

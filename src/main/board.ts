@@ -13,6 +13,7 @@
 import { app, BrowserWindow, ipcMain, Notification, screen } from 'electron';
 import * as fs from 'fs';
 import * as path from 'path';
+import { hardenFramelessWindow } from './frameless-harden';
 
 const logFile = path.join(__dirname, '..', '..', '.temp', 'hotkey.log');
 function boardLog(msg: string): void {
@@ -90,6 +91,7 @@ export function createBoard(): void {
     hasShadow: false,
     fullscreenable: false,
     focusable: true,
+    show: false, // 启动不常驻；由热键/托盘/徽标唤起
     webPreferences: {
       preload: path.join(__dirname, 'preload.js'),
       contextIsolation: true,
@@ -99,6 +101,9 @@ export function createBoard(): void {
   });
   win.setAlwaysOnTop(true, 'screen-saver');
   // 注意：透明窗口不能用 setContentProtection —— DWM 会丢弃合成导致不显示
+  // 标题栏残留治理：加固样式，并在每次显示时再刷一遍（看板带拖拽/停靠，显示路径多）
+  hardenFramelessWindow(win);
+  win.on('show', () => hardenFramelessWindow(win));
   win.loadFile(path.join(__dirname, '..', '..', 'src', 'renderer', 'board.html'));
 
   win.on('closed', () => { win = null; });
@@ -217,7 +222,7 @@ export function hideBoard(): void {
 export function toggleBoard(): void {
   if (!win || win.isDestroyed()) return;
   if (!win.isVisible()) {
-    win.show();
+    win.showInactive();
     setExpanded(true);
     return;
   }
@@ -228,7 +233,7 @@ export function toggleBoard(): void {
 
 export function showBoard(): void {
   if (!win || win.isDestroyed()) return;
-  if (!win.isVisible()) { win.show(); }
+  if (!win.isVisible()) { win.showInactive(); }
   setExpanded(true);
 }
 

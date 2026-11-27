@@ -1,0 +1,79 @@
+/* 灵标共享设计令牌：单舞台 / 极简伴随（2026-11-25）
+   纸白 + 墨字 + 单一钴蓝；实色面、1px 细边、单层阴影；不用玻璃/磨砂/折射。
+   旧变量名保留为 alias，避免四页一次性大爆炸。 */
+:root {
+  color-scheme: light;
+
+  /* ---- 纸面 ---- */
+  --paper: #ffffff;
+  --paper-2: #fafaf8;
+  --surface: #ffffff;
+  --sunken: #f3f2ee;
+  --bg: var(--surface);
+  --bg-soft: var(--paper-2);
+  --bg-hover: #f0efe9;
+
+  /* ---- 墨 ---- */
+  --ink: #16161a;
+  --ink-2: #4a4a52;
+  --ink-3: #6b6b74;
+
+  /* ---- 分隔 ---- */
+  --line: #e8e8ec;
+  --line-strong: #d8d8de;
+
+  /* ---- 强调（一屏只有一个蓝主按钮 / 一个环 / 一个星点） ---- */
+  --accent: #2f5bea;
+  --accent-hover: #2449c4;
+  --accent-pressed: #2449c4;
+  --accent-soft: #eef2ff;
+  --star-a: #7c9dff;
+  --star-b: #315be8;
+
+  /* ---- 状态（只做 8px 点 / 1px 边） ---- */
+  --ok: #0e9f6e;
+  --warn: #b45309;
+  --danger: #dc2626;
+  --busy: var(--ink); /* 旧 token：不再用橙色 */
+
+  /* ---- 圆角：只保留 8 / 12 / 16 / 999 ---- */
+  --r-sm: 8px;
+  --r-md: 12px;
+  --r-lg: 16px;
+  --r-xl: var(--r-lg);
+  --r-pill: 999px;
+
+  /* ---- 阴影：只保留一层浮层阴影 ---- */
+  --shadow: 0 8px 28px rgba(20, 20, 26, 0.10);
+  --shadow-card: var(--shadow);
+  --shadow-sm: 0 1px 2px rgba(20, 20, 26, 0.05);
+
+  /* ---- 字阶：12 / 14 / 17 / 22 ---- */
+  --text-xs: 12px;
+  --text-sm: 14px;
+  --text-md: 17px;
+  --text-lg: 22px;
+  --lh-tight: 1.3;
+  --lh-body: 1.5;
+  --lh-loose: 1.6;
+
+  /* ---- 间距：4 的倍数 ---- */
+  --s1: 4px;
+  --s2: 8px;
+  --s3: 12px;
+  --s4: 16px;
+  --s5: 24px;
+  --s6: 32px;
+
+  /* ---- 动效 ---- */
+  --ease: cubic-bezier(0.2, 0.8, 0.2, 1);
+  --dur-fast: 120ms;
+  --dur-base: 180ms;
+  --dur-slow: 260ms;
+
+  /* ---- 焦点 ---- */
+  --focus-ring: 0 0 0 2px rgba(47, 91, 234, 0.28);
+
+  /* ---- 字体 ---- */
+  --font: "Segoe UI Variable Text", "Microsoft YaHei UI", "Microsoft YaHei", "Segoe UI", sans-serif;
+}

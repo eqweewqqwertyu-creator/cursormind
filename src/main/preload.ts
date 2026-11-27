@@ -14,9 +14,13 @@ contextBridge.exposeInMainWorld('cursormind', {
   onCursor(cb: (p: { x: number; y: number }) => void): void {
     ipcRenderer.on('cursor', (_e, p) => cb(p));
   },
-  /** 灵球玻璃背景实层：请求一次桌面截屏（dataUrl；透明窗口磨砂/折射用，同 panel 机制） */
-  captureBackdrop(): Promise<string> {
-    return ipcRenderer.invoke('orb:capture-backdrop');
+  /** 光标动效接管：藏系统光标（overlay 画箭头+流光） */
+  cursorBlank(): void {
+    ipcRenderer.send('cursor:blank');
+  },
+  /** 光标动效结束：切回静态蓝箭头（系统级保底） */
+  cursorImage(): void {
+    ipcRenderer.send('cursor:image');
   },
   /** 语音胶囊态识别完成后提交问题（走 Agent 链路） */
   submitVoice(text: string): void {
@@ -29,6 +33,14 @@ contextBridge.exposeInMainWorld('cursormind', {
   /** 圈选 2.0：dwell 收笔成功 → 主进程暂存轨迹（提问时才合成带墨截图） */
   strokeFinish(points: Array<{ x: number; y: number }>): void {
     ipcRenderer.send('sprite:strokeFinish', points);
+  },
+  /** pointerRideStop 已结算完（可能补发最后一次 strokeFinish）后回 ack */
+  pointerRideStopped(): void {
+    ipcRenderer.send('sprite:rideStopped');
+  },
+  /** 实时截图兜底：overlay 已隐藏并完成一帧合成 */
+  captureReady(): void {
+    ipcRenderer.send('sprite:captureReady');
   },
 
   // —— 提问/设置 dock ——
@@ -56,6 +68,28 @@ contextBridge.exposeInMainWorld('cursormind', {
   onPanelMeta(cb: (meta: string) => void): void {
     ipcRenderer.on('panel:meta', (_e, meta) => cb(meta));
   },
+  /** 图片附件快照（JSON 字符串；主进程全量推送） */
+  onPanelAttachments(cb: (json: string) => void): void {
+    ipcRenderer.on('panel:attachments', (_e, json) => cb(json));
+  },
+  /** 面板打开/加载时主动拉一次当前附件快照 */
+  getAttachments(): Promise<string> {
+    return ipcRenderer.invoke('panel:attachments-get');
+  },
+  removeAttachment(id: string): void {
+    ipcRenderer.send('panel:attachment-remove', id);
+  },
+  /** 打开本地文件选择器（返回加入/拒绝数量） */
+  pickImage(): Promise<{ ok: boolean; added?: number; rejected?: number; reason?: string }> {
+    return ipcRenderer.invoke('panel:pick-image');
+  },
+  /** 实时截图兜底：临时隐藏输入卡 */
+  onPanelCaptureMode(cb: (on: boolean) => void): void {
+    ipcRenderer.on('panel:capture-mode', (_e, on) => cb(on));
+  },
+  panelCaptureReady(): void {
+    ipcRenderer.send('panel:captureReady');
+  },
   submitQuestion(text: string): void {
     ipcRenderer.send('panel:question', text);
   },
@@ -73,13 +107,21 @@ contextBridge.exposeInMainWorld('cursormind', {
   onPanelAudio(cb: (src: string) => void): void {
     ipcRenderer.on('panel:audio', (_e, src) => cb(src));
   },
-  /** 接收桌面截屏（面板展开时主进程推一次，做液态玻璃背景实层） */
-  onPanelBackdrop(cb: (dataUrl: string) => void): void {
-    ipcRenderer.on('panel:backdrop', (_e, dataUrl) => cb(dataUrl));
+  /** 立即停止当前语音并清空队列（新一轮提问 / Ctrl+Alt+N / Esc） */
+  onPanelAudioStop(cb: () => void): void {
+    ipcRenderer.on('panel:audio-stop', () => cb());
   },
-  /** 透明区域穿透切换（v=true 穿透给下层应用） */
+  /** 音频真正开始播放：主进程据此记录端到端首声延迟 */
+  audioStarted(): void {
+    ipcRenderer.send('panel:audio-started');
+  },
+  /** 透明区域穿透切换（旧通道；新逻辑由主进程按光标位置判定） */
   setIgnore(v: boolean): void {
     ipcRenderer.send('panel:set-ignore', v);
+  },
+  /** 上报当前可见卡片矩形（窗口内坐标），主进程据此决定接收点击还是穿透 */
+  setHitRects(rects: Array<{ x: number; y: number; width: number; height: number }>): void {
+    ipcRenderer.send('panel:hit-rects', rects);
   },
 
   // —— 文字操作卡片 ——
@@ -149,6 +191,53 @@ contextBridge.exposeInMainWorld('cursormind', {
     ipcRenderer.send('board:hide');
   },
 
+  // —— 顶部灵动岛（后台任务控制台 + 语音态）——
+  onIslandData(cb: (json: string) => void): void {
+    ipcRenderer.on('island:data', (_e, json) => cb(json));
+  },
+  onIslandCursor(cb: (inside: boolean) => void): void {
+    ipcRenderer.on('island:cursor', (_e, inside) => cb(inside));
+  },
+  onIslandOpen(cb: () => void): void {
+    ipcRenderer.on('island:open', () => cb());
+  },
+  onIslandCollapse(cb: () => void): void {
+    ipcRenderer.on('island:collapse', () => cb());
+  },
+  onIslandBlur(cb: () => void): void {
+    ipcRenderer.on('island:blur', () => cb());
+  },
+  islandLoad(): void {
+    ipcRenderer.send('island:load');
+  },
+  islandReady(): void {
+    ipcRenderer.send('island:ready');
+  },
+  islandBounds(rect: { x: number; y: number; width: number; height: number }): void {
+    ipcRenderer.send('island:bounds', rect);
+  },
+  islandEngage(): void {
+    ipcRenderer.send('island:engage');
+  },
+  islandCancel(id: string): void {
+    ipcRenderer.send('island:cancel', id);
+  },
+  islandView(id: string): void {
+    ipcRenderer.send('island:view', id);
+  },
+  islandRemove(id: string): void {
+    ipcRenderer.send('island:remove', id);
+  },
+  islandClearFinished(): void {
+    ipcRenderer.send('island:clear-finished');
+  },
+  islandHide(): void {
+    ipcRenderer.send('island:hide');
+  },
+  islandOpenPanel(): void {
+    ipcRenderer.send('island:open-panel');
+  },
+
   // —— 后台任务条（多 Agent 作业小提示）——
   onTaskData(cb: (json: string, expandedJson: string) => void): void {
     ipcRenderer.on('taskstrip:data', (_e, json, expandedJson) => cb(json, expandedJson));
@@ -181,5 +270,27 @@ contextBridge.exposeInMainWorld('cursormind', {
   },
   mcpSave(partial: unknown): void {
     ipcRenderer.send('mcp:save', partial);
+  },
+  /** 复制文本到剪贴板（MCP 安装命令等） */
+  copyText(text: string): void {
+    ipcRenderer.send('app:copy', text);
+  },
+  /** MCP 配置文件路径（设置面板排查用） */
+  mcpPath(): Promise<string> {
+    return ipcRenderer.invoke('mcp:path');
+  },
+
+  // —— 技能（SKILL）开关 ——
+  /** 技能清单（含描述/关键词/启用态），设置面板渲染用 */
+  listSkills(): Promise<Array<{ dir: string; name: string; description: string; keywords: string; enabled: boolean; bodyChars: number }>> {
+    return ipcRenderer.invoke('skills:list');
+  },
+  /** 开关一个技能，返回刷新后的清单（下一次任务即生效，无需重启） */
+  setSkillEnabled(dir: string, enabled: boolean): Promise<Array<{ dir: string; name: string; description: string; keywords: string; enabled: boolean; bodyChars: number }>> {
+    return ipcRenderer.invoke('skills:set-enabled', dir, enabled);
+  },
+  /** 打开 skills 目录（资源管理器） */
+  openSkillsDir(): Promise<string> {
+    return ipcRenderer.invoke('skills:open-dir');
   },
 });

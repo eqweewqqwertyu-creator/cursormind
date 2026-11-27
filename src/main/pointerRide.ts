@@ -1,15 +1,17 @@
 /**
- * PointerRide：语音圈选 2.0 的鼠标轨迹采集器（复刻 heyClicky PointerMoveFeed）。
+ * PointerRide：语音/打字态圈选的鼠标轨迹采集器（复刻 heyClicky PointerMoveFeed）。
  *
- * 设计（任务书 §4.1）：
- *  - 只读轮询 screen.getCursorScreenPoint()（无钩子无拦截——v1 钩子方案停用根因就此消除）
- *  - 移动 ≥4px 才发点（采样密度沿用 v1）；累计移动 ≥24px 才 armed（普通路过不画墨）
- *  - 只在语音会话期运行，stop() 后零开销
- * 判定智能全部交给模型侧（dwell 收笔在 renderer、闭合粗检 + VQA 见 lasso.ts/renderer.js），
- * 本模块只做采集、发点、终段清理三件事。
+ * 设计：
+ *  - 只读轮询 screen.getCursorScreenPoint()（无钩子无拦截）
+ *  - 移动 ≥4px 才发点；累计移动 ≥24px 才 armed（普通路过不画墨）
+ *  - 只在输入会话期运行，stop() 后零开销
+ *  - stop() 返回 Promise：等 renderer 处理完 pointerRideStop（可能补发最后一次
+ *    strokeFinish）并回 sprite:rideStopped 后 resolve，解决「画完立刻回车丢圈」竞态。
  */
 import { screen } from 'electron';
-import { sendCommand } from './overlay';
+import { sendCommand, setCursorPollingPrecise } from './overlay';
+
+export type RideMode = 'typing' | 'voice';
 
 export interface RidePoint {
   x: number;
@@ -20,18 +22,23 @@ export interface RidePoint {
 const POLL_MS = 16;        // ~60Hz
 const SAMPLE_DIST_PX = 4;  // 移动 ≥4px 才记点（v1 采样密度）
 const ARM_DIST_PX = 24;    // 累计移动 ≥24px 才 armed：普通路过不画墨
+const STOP_ACK_TIMEOUT_MS = 150;
 
 let timer: NodeJS.Timeout | null = null;
 let last: RidePoint | null = null;
-let accrued = 0;           // 累计移动量（armed 判定用，任务书附注 2：累加器写法）
+let accrued = 0;           // 累计移动量（armed 判定用）
 let armed = false;
+let rideMode: RideMode = 'voice';
+let stopWaiters: Array<() => void> = [];
 
-/** 开启采集（语音态开始时调用；重复 start 幂等） */
-export function startPointerRide(): void {
+/** 开启采集（语音/打字态开始时调用；重复 start 幂等，但会更新 mode） */
+export function startPointerRide(mode: RideMode = 'voice'): void {
+  rideMode = mode; // 必须在 if (timer) return 之前：语音/打字切换时也要更新
   if (timer) return;
   last = null;
   accrued = 0;
   armed = false;
+  setCursorPollingPrecise(true);
   timer = setInterval(() => {
     try {
       tick();
@@ -41,8 +48,8 @@ export function startPointerRide(): void {
   }, POLL_MS);
 }
 
-/** 停止采集并通知渲染层清理墨迹（语音态结束/双击/Esc/撤胶囊） */
-export function stopPointerRide(): void {
+/** 停止采集；等渲染层结算完最后一笔（或 150ms 超时）后 resolve */
+export function stopPointerRide(): Promise<void> {
   if (timer) {
     clearInterval(timer);
     timer = null;
@@ -50,7 +57,34 @@ export function stopPointerRide(): void {
   last = null;
   accrued = 0;
   armed = false;
+  setCursorPollingPrecise(false);
   sendCommand({ type: 'pointerRideStop' });
+  return new Promise<void>((resolve) => {
+    let done = false;
+    const finish = (): void => {
+      if (done) return;
+      done = true;
+      stopWaiters = stopWaiters.filter((w) => w !== finish);
+      resolve();
+    };
+    stopWaiters.push(finish);
+    setTimeout(finish, STOP_ACK_TIMEOUT_MS);
+  });
+}
+
+/** 渲染层处理完 pointerRideStop（含可能的 strokeFinish）后回 ack */
+export function ackPointerRideStopped(): void {
+  const waiters = stopWaiters;
+  stopWaiters = [];
+  for (const w of waiters) w();
+}
+
+export function isPointerRideActive(): boolean {
+  return timer !== null;
+}
+
+export function getPointerRideMode(): RideMode {
+  return rideMode;
 }
 
 function tick(): void {

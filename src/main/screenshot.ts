@@ -1,4 +1,61 @@
 import { desktopCapturer, screen, nativeImage } from 'electron';
+import * as fs from 'fs';
+import * as path from 'path';
+import { setIslandCaptureHidden } from './island';
+
+/**
+ * 截图安全模式：本机 GPU 合成链路损坏时（GPU 进程反复 0xC0000005），
+ * desktopCapturer 会把主进程一起带崩（JS 层 try/catch 拦不住原生崩溃）。
+ * 策略：截图前落一个「进行中」标记，成功后删除；启动时发现标记残留，
+ * 说明上次正是死在截图里 → 本次运行禁用截图，应用照常可用（只是无法指路）。
+ * 也可用 CURSORMIND_CAPTURE=0 手动禁用。
+ */
+const INFLIGHT = path.join(__dirname, '..', '..', '.temp', 'capture-inflight');
+const DISABLED_FLAG = path.join(__dirname, '..', '..', '.temp', 'capture-disabled');
+let captureDisabled = process.env.CURSORMIND_CAPTURE === '0';
+let inflightArmed = false;
+
+export function isCaptureDisabled(): boolean {
+  return captureDisabled;
+}
+
+/** 启动时调用：
+ *  - 有 capture-disabled 标记 → 持续禁用（修好机器后删掉该文件即可恢复）；
+ *  - 上次死在截图里（inflight 残留）→ 写入 capture-disabled，本次起禁用；
+ *  - CURSORMIND_CAPTURE=1 → 强制恢复并清标记。 */
+export function initCaptureGuard(): void {
+  const forceOn = process.env.CURSORMIND_CAPTURE === '1';
+  try {
+    if (forceOn) {
+      if (fs.existsSync(DISABLED_FLAG)) fs.unlinkSync(DISABLED_FLAG);
+      if (fs.existsSync(INFLIGHT)) fs.unlinkSync(INFLIGHT);
+      captureDisabled = false;
+    } else {
+      if (fs.existsSync(INFLIGHT)) {
+        fs.unlinkSync(INFLIGHT);
+        fs.writeFileSync(DISABLED_FLAG, String(Date.now()));
+      }
+      if (fs.existsSync(DISABLED_FLAG)) captureDisabled = true;
+    }
+  } catch { /* 忽略 */ }
+  if (captureDisabled) {
+    try {
+      fs.appendFileSync(path.join(__dirname, '..', '..', '.temp', 'hotkey.log'),
+        '[capture] 截图已禁用（上次死在截图或 CURSORMIND_CAPTURE=0）：指路/圈选不可用；' +
+        '恢复：删除 .temp\\capture-disabled，或用 CURSORMIND_CAPTURE=1 启动\n');
+    } catch { /* 忽略 */ }
+  }
+}
+
+function armInflight(): void {
+  try { fs.mkdirSync(path.dirname(INFLIGHT), { recursive: true }); fs.writeFileSync(INFLIGHT, String(Date.now())); inflightArmed = true; } catch { /* 忽略 */ }
+}
+function disarmInflight(): void {
+  if (!inflightArmed) return;
+  inflightArmed = false;
+  try { if (fs.existsSync(INFLIGHT)) fs.unlinkSync(INFLIGHT); } catch { /* 忽略 */ }
+}
+
 
 export interface ScreenShot {
   /** data URL（data:image/jpeg;base64,...） */
@@ -9,6 +66,57 @@ export interface ScreenShot {
   /** 屏幕逻辑尺寸（DIP，用于坐标换算） */
   screenWidth: number;
   screenHeight: number;
+  /** 裁剪图左上角在屏幕上的 DIP 偏移（全屏图为 0/undefined） */
+  originX?: number;
+  originY?: number;
+}
+
+/**
+ * 从一张 DIP 截图里裁出屏幕 DIP 矩形区域，返回带 origin 的新 ScreenShot。
+ * 用于给 Qwen 发「前台窗口局部图」；坐标映射只认 screenWidth/Height + origin。
+ */
+export function cropShot(
+  shot: ScreenShot,
+  rectDip: { x: number; y: number; width: number; height: number },
+  pad = 16
+): ScreenShot | null {
+  try {
+    const img = nativeImage.createFromDataURL(shot.dataUrl);
+    if (img.isEmpty()) return null;
+    const size = img.getSize();
+    const baseX = shot.originX || 0;
+    const baseY = shot.originY || 0;
+    // rectDip 是屏幕 DIP；先转成该截图内的局部 DIP（截图 DIP 尺寸 = screenWidth/Height）
+    const scaleX = size.width / Math.max(1, shot.screenWidth);
+    const scaleY = size.height / Math.max(1, shot.screenHeight);
+    let x = Math.floor((rectDip.x - baseX - pad) * scaleX);
+    let y = Math.floor((rectDip.y - baseY - pad) * scaleY);
+    let w = Math.ceil((rectDip.width + pad * 2) * scaleX);
+    let h = Math.ceil((rectDip.height + pad * 2) * scaleY);
+    x = Math.max(0, Math.min(x, size.width - 8));
+    y = Math.max(0, Math.min(y, size.height - 8));
+    w = Math.max(8, Math.min(w, size.width - x));
+    h = Math.max(8, Math.min(h, size.height - y));
+    let cropped = img.crop({ x, y, width: w, height: h });
+    const maxSide = Math.max(w, h);
+    if (maxSide > 1600) {
+      const k = 1600 / maxSide;
+      cropped = cropped.resize({ width: Math.max(1, Math.round(w * k)), height: Math.max(1, Math.round(h * k)) });
+    }
+    const out = cropped.getSize();
+    const jpeg = cropped.toJPEG(90);
+    return {
+      dataUrl: 'data:image/jpeg;base64,' + jpeg.toString('base64'),
+      width: out.width,
+      height: out.height,
+      screenWidth: w / scaleX,
+      screenHeight: h / scaleY,
+      originX: baseX + x / scaleX,
+      originY: baseY + y / scaleY,
+    };
+  } catch {
+    return null;
+  }
 }
 
 interface RawGrab {
@@ -27,14 +135,26 @@ interface RawGrab {
  * 全屏 JPEG 编码 → 解码 → 再编码 双重损耗（约省 100-200ms 且画质无损）。
  */
 async function grabRaw(): Promise<RawGrab | null> {
+  if (captureDisabled) return null;
   const display = screen.getPrimaryDisplay();
   const { width, height } = display.size;
-  // 按 DIP 尺寸取图（实测 1536×864 下模型估坐标精准；物理像素大图反而劣化估读）
-  const sources = await desktopCapturer.getSources({
-    types: ['screen'],
-    thumbnailSize: { width, height },
-  });
-  if (!sources || sources.length === 0) return null;
+  // 灵动岛常驻顶部中央：截图前先藏起来，避免它进入视觉图/挡住顶部控件。
+  // 计数器支持并发截图；等 16ms 让 DWM 合成一帧后再抓。
+  setIslandCaptureHidden(true);
+  try {
+    await new Promise((r) => setTimeout(r, 16));
+    // 按 DIP 尺寸取图（实测 1536×864 下模型估坐标精准；物理像素大图反而劣化估读）
+    armInflight();
+    let sources: Electron.DesktopCapturerSource[] = [];
+    try {
+      sources = await desktopCapturer.getSources({
+        types: ['screen'],
+        thumbnailSize: { width, height },
+      });
+    } finally {
+      disarmInflight();
+    }
+    if (!sources || sources.length === 0) return null;
   const primary =
     sources.find((s) => s.display_id === String(display.id)) || sources[0];
   if (!primary) return null;
@@ -42,12 +162,15 @@ async function grabRaw(): Promise<RawGrab | null> {
   if (thumb.isEmpty()) return null;
   const size = thumb.getSize();
   return {
-    image: thumb,
-    width: size.width,
-    height: size.height,
-    screenWidth: width,
-    screenHeight: height,
-  };
+      image: thumb,
+      width: size.width,
+      height: size.height,
+      screenWidth: width,
+      screenHeight: height,
+    };
+  } finally {
+    setIslandCaptureHidden(false);
+  }
 }
 
 /**

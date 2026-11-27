@@ -4,127 +4,27 @@
   const q = document.getElementById('q');
   const reply = document.getElementById('reply');
   const reset = document.getElementById('reset');
+  const attachRow = document.getElementById('attachRow');
+  const addBtn = document.getElementById('addBtn');
   const api = window.cursormind;
   if (!api) return;
 
-  // ================= 液态玻璃弹性交互（glass.html 方案移植） =================
-  // 鼠标在面板上移动 → 面板朝鼠标轻拉（±5px、lerp 平滑）、双色差层错位 ±1.1px 出彩色镶边、
-  // 聚光跟随、按压轻缩 0.97。弹性偏移写入 elastic；MorphEngine.apply 与本节 rAF
-  // 用同一变换公式消费，morph 动画与弹性不会互相覆盖。
-  const elastic = { x: 0, y: 0, s: 1 };
-  const elasticTarget = { x: 0, y: 0, s: 1 };
-  const GLASS_STRENGTH = 5;
-  const GLASS_SMOOTH = 0.06;
-  const GLASS_PRESS = 0.97;
-  let glassPanel = null;
-  let glassRaf = 0;
-
-  function panelMorphX(panel) {
-    const m = panel === searchPanel ? searchMorph : panel === settingsPanel ? settingsMorph : null;
-    return m && m.current ? m.current.x : 0;
-  }
-
-  function applyGlassTransform(panel) {
-    panel.style.transform =
-      'translateX(calc(-50% + ' + (panelMorphX(panel) + elastic.x).toFixed(1) + 'px)) translateY(' +
-      elastic.y.toFixed(1) + 'px) scale(' + elastic.s.toFixed(3) + ')';
-  }
-
-  function glassFrame() {
-    glassRaf = 0;
-    elastic.x += (elasticTarget.x - elastic.x) * GLASS_SMOOTH;
-    elastic.y += (elasticTarget.y - elastic.y) * GLASS_SMOOTH;
-    elastic.s += (elasticTarget.s - elastic.s) * 0.3;
-    if (glassPanel && glassPanel.classList.contains('visible')) {
-      applyGlassTransform(glassPanel);
-      const g = glassPanel._lg;
-      if (g) {
-        if (g.chromaR) g.chromaR.style.transform = 'translate(' + (elastic.x + 1.1).toFixed(2) + 'px, ' + (elastic.y + 0.4).toFixed(2) + 'px)';
-        if (g.chromaB) g.chromaB.style.transform = 'translate(' + (elastic.x - 1.1).toFixed(2) + 'px, ' + (elastic.y - 0.4).toFixed(2) + 'px)';
-      }
-    }
-    const settled =
-      Math.abs(elasticTarget.x - elastic.x) < 0.01 &&
-      Math.abs(elasticTarget.y - elastic.y) < 0.01 &&
-      Math.abs(elasticTarget.s - elastic.s) < 0.001;
-    const atRest = elasticTarget.x === 0 && elasticTarget.y === 0 && elasticTarget.s === 1;
-    if (!(settled && atRest)) glassRaf = requestAnimationFrame(glassFrame);
-  }
-
-  function startGlassLoop() {
-    if (!glassRaf) glassRaf = requestAnimationFrame(glassFrame);
-  }
-
-  function resetGlassElastic() {
-    elastic.x = 0; elastic.y = 0; elastic.s = 1;
-    elasticTarget.x = 0; elasticTarget.y = 0; elasticTarget.s = 1;
-    glassPanel = null;
-  }
-
-  function bindLiquidGlass(panel) {
-    const spot = panel.querySelector('.spot-light');
-    const chromaR = panel.querySelector('.chroma-r');
-    const chromaB = panel.querySelector('.chroma-b');
-    panel._lg = { spot, chromaR, chromaB };
-
-    panel.addEventListener('mousemove', (e) => {
-      const rect = panel.getBoundingClientRect();
-      const x = e.clientX - rect.left;
-      const y = e.clientY - rect.top;
-      const cx = rect.width / 2;
-      const cy = rect.height / 2;
-      glassPanel = panel;
-      elasticTarget.x = ((x - cx) / cx) * GLASS_STRENGTH;
-      elasticTarget.y = ((y - cy) / cy) * GLASS_STRENGTH;
-      if (spot) { spot.style.left = x + 'px'; spot.style.top = y + 'px'; }
-      startGlassLoop();
-    });
-    panel.addEventListener('mouseleave', () => {
-      if (glassPanel !== panel) return;
-      elasticTarget.x = 0;
-      elasticTarget.y = 0;
-      startGlassLoop();
-    });
-    panel.addEventListener('mousedown', (e) => {
-      // 输入框/按钮上按压不缩（那是点击意图，不是“捏玻璃”）
-      if (e.target.closest && e.target.closest('input, button, label, .hit')) return;
-      glassPanel = panel;
-      elasticTarget.s = GLASS_PRESS;
-      startGlassLoop();
-    });
-  }
-  window.addEventListener('mouseup', () => {
-    if (elasticTarget.s !== 1) {
-      elasticTarget.s = 1;
-      startGlassLoop();
-    }
-  });
-  bindLiquidGlass(searchPanel);
-  bindLiquidGlass(settingsPanel);
-
-  // 主进程推送的桌面截屏 → 两块背景实层共用（面板位置不同但都是底部区域，够用）
-  if (api.onPanelBackdrop) {
-    api.onPanelBackdrop(function (dataUrl) {
-      if (!dataUrl) return;
-      const bgs = [document.getElementById('lgBgSearch'), document.getElementById('lgBgSettings')];
-      bgs.forEach(function (el) {
-        if (el) {
-          el.style.backgroundImage = 'url(' + dataUrl + ')';
-          el.classList.add('ready');
-        }
-      });
-    });
-  }
+  // 图片附件视图状态（主进程是唯一权威，这里只渲染快照）
+  let attachItems = [];
+  let pendingResize = false;
+  let picking = false;
+  let captureTimer = 0;
+  const ATTACH_ROW_H = 74; // 64 缩略图 + 10 顶部 padding
 
   // ================= MorphEngine：高阻尼弹簧（fluid morph） =================
   // 过阻尼弹簧积分器：快速起步 → 长尾缓慢沉降，无回弹振荡（高阻尼特征）。
   // 同一进度 t 驱动 width/height/radius/x 四个属性，幂次微差产生"流体错位感"。
   const PANEL_W = 540; // 搜索面板展开宽度
-  const PANEL_R = 18;  // 展开圆角
+  const PANEL_R = 16;  // 展开圆角（单舞台卡片：16px）
   const SETTINGS_W = 480; // 设置面板展开宽度（调大；高度内容自适应）
   // 打字模式（Gemini 式）：横向小卡贴鼠标右下——输入行 + 预设问题排
   const COMPACT_W = 460;
-  const COMPACT_H = 104;
+  const COMPACT_H = 116; // 输入行改为带 margin 的软底容器后加高（避免预设问题排被裁）
 
   function createMorph(el) {
     let raf = 0;
@@ -141,8 +41,8 @@
       el.style.width = cur.w.toFixed(1) + 'px';
       el.style.height = cur.h.toFixed(1) + 'px';
       el.style.borderRadius = cur.r.toFixed(1) + 'px';
-      // x = 面板中心相对舞台中心的偏移；弹性跟随（glass.html）叠加在同一变换上，与 applyGlassTransform 同公式
-      el.style.transform = 'translateX(calc(-50% + ' + (cur.x + elastic.x).toFixed(1) + 'px)) translateY(' + elastic.y.toFixed(1) + 'px) scale(' + elastic.s.toFixed(3) + ')';
+      // x = 面板中心相对舞台中心的偏移
+      el.style.transform = 'translateX(calc(-50% + ' + cur.x.toFixed(1) + 'px))';
     }
 
     function lerp(a, b, k) { return a + (b - a) * k; }
@@ -219,7 +119,102 @@
     panel.style.transform = 'translateX(-50%)';
     const h = panel.scrollHeight;
     panel.style.cssText = prev;
-    return Math.max(h, 92);
+    // 窗口固定 760 高：内容不能无限长，超出交给 #reply 内部滚动
+    return Math.min(700, Math.max(h, 92));
+  }
+
+  // ================= 图片附件行 =================
+  function renderAttachRow() {
+    if (!attachRow) return;
+    attachRow.textContent = '';
+    for (const a of attachItems) {
+      const wrap = document.createElement('div');
+      wrap.className = 'att' + (a.status === 'pending' ? ' pending' : '');
+      wrap.setAttribute('data-id', a.id);
+      if (a.status !== 'pending' && a.thumbDataUrl) {
+        const img = document.createElement('img');
+        img.src = a.thumbDataUrl;
+        img.alt = '';
+        wrap.appendChild(img);
+      }
+      const x = document.createElement('button');
+      x.className = 'att-x hit';
+      x.setAttribute('data-id', a.id);
+      x.setAttribute('title', '移除');
+      x.innerHTML = '<svg viewBox="0 0 16 16"><line x1="4" y1="4" x2="12" y2="12"/><line x1="12" y1="4" x2="4" y2="12"/></svg>';
+      wrap.appendChild(x);
+      attachRow.appendChild(wrap);
+    }
+    attachRow.classList.toggle('show', attachItems.length > 0);
+    attachRow.setAttribute('aria-hidden', attachItems.length ? 'false' : 'true');
+  }
+
+  function applyAttachments(json) {
+    let list = [];
+    try { list = JSON.parse(json); } catch (err) { list = []; }
+    attachItems = Array.isArray(list) ? list : [];
+    renderAttachRow();
+    relayoutSearch();
+  }
+
+  function pullAttachments() {
+    if (!api.getAttachments) return;
+    api.getAttachments().then(applyAttachments).catch(() => {});
+  }
+
+  function relayoutSearch() {
+    if (mode !== 'search') return;
+    if (!searchPanel.classList.contains('landed')) { pendingResize = true; return; }
+    const compact = searchPanel.classList.contains('compact');
+    const w = compact ? COMPACT_W : PANEL_W;
+    const h = compact
+      ? COMPACT_H + (attachItems.length ? ATTACH_ROW_H : 0)
+      : measurePanelH(searchPanel);
+    const cur = searchMorph.current || DOCK_GEO;
+    if (Math.abs(cur.w - w) < 0.5 && Math.abs(cur.h - h) < 0.5) { reportHitRects(true); return; }
+    searchMorph.go({ w: cur.w, h: cur.h, r: cur.r, x: cur.x }, { w, h, r: PANEL_R, x: 0 }, function () {
+      reportHitRects(true);
+    });
+  }
+
+  // 实时截图兜底：把面板内容临时透明（不 display:none，避免焦点/白条问题）
+  function setCaptureHidden(on) {
+    const stage = document.getElementById('stage');
+    if (!stage) return;
+    stage.style.opacity = on ? '0' : '';
+    if (on) {
+      clearTimeout(captureTimer);
+      captureTimer = setTimeout(() => { stage.style.opacity = ''; }, 1500);
+      requestAnimationFrame(() => requestAnimationFrame(() => {
+        if (api.panelCaptureReady) api.panelCaptureReady();
+      }));
+    }
+  }
+  if (api.onPanelCaptureMode) api.onPanelCaptureMode(setCaptureHidden);
+
+  if (api.onPanelAttachments) api.onPanelAttachments(applyAttachments);
+  if (attachRow) {
+    attachRow.addEventListener('click', (e) => {
+      const btn = e.target && e.target.closest ? e.target.closest('.att-x') : null;
+      if (!btn) return;
+      e.stopPropagation();
+      const id = btn.getAttribute('data-id');
+      if (id && api.removeAttachment) api.removeAttachment(id);
+    });
+  }
+  if (addBtn) {
+    addBtn.addEventListener('click', () => {
+      if (attachItems.length >= 4) { q.focus(); return; }
+      if (picking || !api.pickImage) return;
+      picking = true;
+      api.pickImage().then(() => {
+        picking = false;
+        q.focus();
+      }).catch(() => {
+        picking = false;
+        q.focus();
+      });
+    });
   }
 
   function openSearch(autoFocus) {
@@ -234,12 +229,18 @@
     // 打字直达（autoFocus=true）→ Gemini 式紧凑小卡（贴鼠标右下）；回复拉回（false）→ 大卡
     const compact = autoFocus === true;
     searchPanel.classList.toggle('compact', compact);
+    const compactH = COMPACT_H + (attachItems.length ? ATTACH_ROW_H : 0);
     const from = DOCK_GEO;
     const to = compact
-      ? { w: COMPACT_W, h: COMPACT_H, r: 22, x: 0 }
+      ? { w: COMPACT_W, h: Math.max(measurePanelH(searchPanel, COMPACT_W), compactH), r: PANEL_R, x: 0 }
       : { w: PANEL_W, h: measurePanelH(searchPanel), r: PANEL_R, x: 0 };
     searchMorph.go(from, to, () => {
       searchPanel.classList.add('landed');
+      if (pendingResize) {
+        pendingResize = false;
+        relayoutSearch();
+      }
+      reportHitRects(true);
       if (autoFocus !== false) q.focus();
     });
   }
@@ -251,11 +252,13 @@
     settingsPanel.classList.add('visible');
     settingsPanel.classList.remove('landed');
     if (api.mcpGet) api.mcpGet(); // 打开设置时拉 MCP 配置（开关/token 回显）
+    loadSkillsList(); // 打开设置时拉技能清单（含启用态回显）
     const from = DOCK_GEO;
     // 设置面板展开到至少 700 高（不只看内容，保证面板本身大气、内容完整平铺）
     const to = { w: SETTINGS_W, h: Math.max(measurePanelH(settingsPanel, SETTINGS_W), 700), r: PANEL_R, x: 0 };
     settingsMorph.go(from, to, () => {
       settingsPanel.classList.add('landed');
+      reportHitRects(true);
     });
   }
 
@@ -265,9 +268,9 @@
     const morph = mode === 'search' ? searchMorph : settingsMorph;
     const cur = morph.current || DOCK_GEO;
     panel.classList.remove('landed');
-    resetGlassElastic(); // 收回时归零弹性（面板缩小过程中不再被鼠标拉扯）
     morph.go({ w: cur.w, h: cur.h, r: cur.r, x: cur.x }, DOCK_GEO, () => {
       panel.classList.remove('visible');
+      reportHitRects(true);
       // 收回后窗口直接隐藏（dock 已删，没有常驻形态）
       if (api.requestHide) api.requestHide();
       q.blur();
@@ -298,6 +301,9 @@
     reply.classList.remove('show');
     reply.textContent = '';
     q.value = '';
+    attachItems = [];
+    renderAttachRow();
+    relayoutSearch();
     q.focus();
   }
   if (reset) reset.addEventListener('click', doReset);
@@ -360,7 +366,7 @@
     const text = q.value.trim();
     if (rec) { try { rec.stop(); } catch (err) {} }
     cleanup();
-    if (text) {
+    if (text || attachItems.length > 0) {
       api.submitQuestion(text);
       q.value = '';
       reply.classList.remove('show');
@@ -382,7 +388,7 @@
   // 发送按钮 + 预设问题胶囊（打字模式）：点击即提交
   function askNow(text) {
     const t = String(text || '').trim();
-    if (!t) return;
+    if (!t && attachItems.length === 0) return;
     api.submitQuestion(t);
     q.value = '';
     reply.classList.remove('show');
@@ -409,24 +415,423 @@
     chkOrb.addEventListener('change', () => api.setOrbVisible(chkOrb.checked));
   }
 
-  // MCP（飞书）开关 + token 输入（设置面板）→ 主进程持久化
-  const chkMcp = document.getElementById('chkMcp');
-  const inMcpToken = document.getElementById('inMcpToken');
+  // ================= MCP 能力开关（统一列表） =================
+  const chkMcpMaster = document.getElementById('chkMcpMaster');
+  const mcpSummary = document.getElementById('mcpSummary');
+  const mcpList = document.getElementById('mcpList');
+  const mcpEditor = document.getElementById('mcpEditor');
+  const mcpEditorTitle = document.getElementById('mcpEditorTitle');
+  const mcpName = document.getElementById('mcpName');
+  const mcpServerName = document.getElementById('mcpServerName');
+  const mcpTransport = document.getElementById('mcpTransport');
+  const mcpCommand = document.getElementById('mcpCommand');
+  const mcpArgs = document.getElementById('mcpArgs');
+  const mcpEnv = document.getElementById('mcpEnv');
+  const mcpUrl = document.getElementById('mcpUrl');
+  const mcpToken = document.getElementById('mcpToken');
+  const mcpTools = document.getElementById('mcpTools');
+  const mcpServerEnabled = document.getElementById('mcpServerEnabled');
+  const mcpDelete = document.getElementById('mcpDelete');
+  const mcpSaveBtn = document.getElementById('mcpSave');
+  const mcpCancel = document.getElementById('mcpCancel');
+  const mcpEditorClose = document.getElementById('mcpEditorClose');
+  const btnMcpAdd = document.getElementById('btnMcpAdd');
+  const btnMcpInstall = document.getElementById('btnMcpInstall');
+  const mcpStdioFields = document.getElementById('mcpStdioFields');
+  const mcpHttpFields = document.getElementById('mcpHttpFields');
+  const mcpTpls = document.getElementById('mcpTpls');
+
+  let mcpState = { enabled: false, servers: [] };
+  let mcpEditingId = null;
+  /** 编辑器不显示的字段（模板带入或原配置保留，如 toolTimeoutMs） */
+  let mcpEditingExtra = {};
+
+  const MCP_TEMPLATES = {
+    feishu: {
+      name: '飞书', serverName: 'feishu', transport: 'streamable-http',
+      url: 'https://mcp.feishu.cn/mcp', tools: 'fetch-doc,search-doc,create-doc,update-doc,list-docs',
+      note: '飞书云文档：搜索/创建/更新文档',
+    },
+    blender: {
+      name: 'Blender', serverName: 'blender', transport: 'stdio',
+      command: 'uvx', args: ['blender-mcp'],
+      // 建模/AI 生成（Hyper3D、Poly Haven）单次调用常超过 2 分钟
+      toolTimeoutMs: 600000,
+      note: '需 uvx（uv）+ blender-mcp 插件；Blender 侧栏点 Start MCP Server',
+    },
+    playwright: {
+      name: '浏览器', serverName: 'browser', transport: 'stdio',
+      command: 'npx', args: ['-y', '@playwright/mcp@latest'], note: 'Playwright MCP（需 Node）',
+    },
+    filesystem: {
+      name: '文件系统', serverName: 'fs', transport: 'stdio',
+      command: 'npx', args: ['-y', '@modelcontextprotocol/server-filesystem'],
+      note: '在参数里补一个允许访问的目录',
+    },
+    github: {
+      name: 'GitHub', serverName: 'github', transport: 'stdio',
+      command: 'npx', args: ['-y', '@modelcontextprotocol/server-github'],
+      env: { GITHUB_TOKEN: '' }, note: '环境变量填 GITHUB_TOKEN',
+    },
+    notion: {
+      name: 'Notion', serverName: 'notion', transport: 'stdio',
+      command: 'npx', args: ['-y', '@notionhq/notion-mcp-server'],
+      env: { NOTION_API_TOKEN: '' }, note: '环境变量填 NOTION_API_TOKEN',
+    },
+    figma: {
+      name: 'Figma', serverName: 'figma', transport: 'streamable-http',
+      url: 'http://127.0.0.1:3845/mcp', note: 'Figma Dev Mode MCP 本地服务',
+    },
+  };
+
+  function renderMcp() {
+    if (!mcpList || !mcpSummary) return;
+    if (chkMcpMaster) chkMcpMaster.checked = !!mcpState.enabled;
+    const list = Array.isArray(mcpState.servers) ? mcpState.servers : [];
+    const active = list.filter((s) => s && s.enabled).length;
+    mcpSummary.textContent = (mcpState.enabled ? '总开关已开' : '总开关已关') + ' · 已启用 ' + active + ' / ' + list.length;
+    mcpList.textContent = '';
+    if (list.length === 0) {
+      const empty = document.createElement('div');
+      empty.className = 'mcp-empty';
+      empty.textContent = '还没有 MCP，点下面的模板或「添加 MCP」';
+      mcpList.appendChild(empty);
+      return;
+    }
+    for (const s of list) {
+      if (!s) continue;
+      const row = document.createElement('div');
+      row.className = 'mcp-row' + ((mcpState.enabled && s.enabled) ? '' : ' off');
+
+      const name = document.createElement('div');
+      name.className = 'mcp-name';
+      const title = document.createElement('div');
+      title.className = 'mcp-row-title';
+      title.textContent = s.name || s.serverName || 'MCP';
+      const meta = document.createElement('div');
+      meta.className = 'mcp-meta';
+      meta.textContent = (s.transport === 'stdio' ? 'stdio · ' + (s.command || '') : 'HTTP · ' + (s.url || '')) +
+        ' · mcp__' + (s.serverName || '') + '__*';
+      name.appendChild(title);
+      name.appendChild(meta);
+
+      const badge = document.createElement('span');
+      badge.className = 'mcp-badge';
+      badge.textContent = s.transport === 'stdio' ? 'stdio' : 'HTTP';
+
+      const sw = document.createElement('label');
+      sw.className = 'switch hit';
+      const cb = document.createElement('input');
+      cb.type = 'checkbox';
+      cb.checked = !!s.enabled;
+      cb.setAttribute('data-id', s.id);
+      const slider = document.createElement('span');
+      slider.className = 'slider';
+      sw.appendChild(cb);
+      sw.appendChild(slider);
+
+      const acts = document.createElement('div');
+      acts.className = 'mcp-row-actions';
+      const edit = document.createElement('button');
+      edit.className = 'icon-btn hit';
+      edit.title = '编辑';
+      edit.setAttribute('data-act', 'edit');
+      edit.setAttribute('data-id', s.id);
+      edit.innerHTML = '<svg viewBox="0 0 24 24"><path d="M4 20h4L18 10l-4-4L4 16v4Z"/><path d="M14 6l4 4"/></svg>';
+      const del = document.createElement('button');
+      del.className = 'icon-btn hit';
+      del.title = '删除';
+      del.setAttribute('data-act', 'delete');
+      del.setAttribute('data-id', s.id);
+      del.innerHTML = '<svg viewBox="0 0 24 24"><path d="M4 7h16"/><path d="M9 7V4h6v3"/><path d="M6 7l1 13h10l1-13"/></svg>';
+      acts.appendChild(edit);
+      acts.appendChild(del);
+
+      row.appendChild(name);
+      row.appendChild(badge);
+      row.appendChild(sw);
+      row.appendChild(acts);
+      mcpList.appendChild(row);
+    }
+  }
+
+  function saveMcpState() {
+    if (api.mcpSave) api.mcpSave({ enabled: !!mcpState.enabled, servers: mcpState.servers });
+    renderMcp();
+  }
+
+  function mcpFieldValue(s) {
+    if (!s) return '';
+    return s.token || (s.headers && (s.headers['X-Lark-MCP-TAT'] || s.headers['X-Lark-MCP-UAT'] ||
+      String(s.headers.Authorization || '').replace(/^Bearer\s+/i, ''))) || '';
+  }
+
+  function toggleMcpFields() {
+    if (!mcpTransport) return;
+    const stdio = mcpTransport.value === 'stdio';
+    if (mcpStdioFields) mcpStdioFields.style.display = stdio ? '' : 'none';
+    if (mcpHttpFields) mcpHttpFields.style.display = stdio ? 'none' : '';
+  }
+
+  function openMcpEditor(server) {
+    if (!mcpEditor) return;
+    mcpEditingId = server && server.id ? server.id : null;
+    mcpEditingExtra = server && server.toolTimeoutMs ? { toolTimeoutMs: server.toolTimeoutMs } : {};
+    if (mcpEditorTitle) mcpEditorTitle.textContent = mcpEditingId ? '编辑 MCP' : '添加 MCP';
+    if (mcpName) mcpName.value = (server && server.name) || '';
+    if (mcpServerName) mcpServerName.value = (server && server.serverName) || '';
+    if (mcpTransport) mcpTransport.value = (server && server.transport === 'stdio') ? 'stdio' : 'streamable-http';
+    if (mcpCommand) mcpCommand.value = (server && server.command) || '';
+    if (mcpArgs) mcpArgs.value = (server && Array.isArray(server.args)) ? server.args.join(', ') : '';
+    if (mcpEnv) mcpEnv.value = (server && server.env) ? Object.entries(server.env).map(([k, v]) => k + '=' + v).join('\n') : '';
+    if (mcpUrl) mcpUrl.value = (server && server.url) || '';
+    if (mcpToken) mcpToken.value = mcpFieldValue(server);
+    if (mcpTools) mcpTools.value = (server && server.tools) || '';
+    if (mcpServerEnabled) mcpServerEnabled.checked = server ? !!server.enabled : true;
+    if (mcpDelete) mcpDelete.hidden = !mcpEditingId;
+    toggleMcpFields();
+    mcpEditor.hidden = false;
+    setTimeout(() => { if (mcpName) mcpName.focus(); }, 30);
+  }
+
+  function closeMcpEditor() {
+    if (mcpEditor) mcpEditor.hidden = true;
+    mcpEditingId = null;
+    mcpEditingExtra = {};
+  }
+
+  function parseEnvText(text) {
+    const out = {};
+    for (const line of String(text || '').split(/\r?\n/)) {
+      const i = line.indexOf('=');
+      if (i > 0) {
+        const k = line.slice(0, i).trim();
+        if (k) out[k] = line.slice(i + 1).trim();
+      }
+    }
+    return out;
+  }
+
+  function saveMcpEditor() {
+    const name = mcpName ? mcpName.value.trim() : '';
+    if (!name) { if (mcpName) mcpName.focus(); return; }
+    if (!Array.isArray(mcpState.servers)) mcpState.servers = [];
+    const transport = mcpTransport && mcpTransport.value === 'stdio' ? 'stdio' : 'streamable-http';
+    const argsText = mcpArgs ? mcpArgs.value.trim() : '';
+    const server = {
+      name,
+      serverName: mcpServerName ? mcpServerName.value.trim() : '',
+      transport,
+      command: mcpCommand && mcpCommand.value.trim() ? mcpCommand.value.trim() : undefined,
+      args: argsText ? argsText.split(',').map((s) => s.trim()).filter(Boolean) : undefined,
+      env: mcpEnv ? parseEnvText(mcpEnv.value) : undefined,
+      url: mcpUrl && mcpUrl.value.trim() ? mcpUrl.value.trim() : undefined,
+      token: mcpToken && mcpToken.value.trim() ? mcpToken.value.trim() : undefined,
+      tools: mcpTools && mcpTools.value.trim() ? mcpTools.value.trim() : undefined,
+      enabled: mcpServerEnabled ? mcpServerEnabled.checked : true,
+    };
+    // 模板带入的超时（编辑器里没有输入框，直接透传保存）
+    if (mcpEditingExtra.toolTimeoutMs) server.toolTimeoutMs = mcpEditingExtra.toolTimeoutMs;
+    if (mcpEditingId) {
+      const idx = mcpState.servers.findIndex((s) => s.id === mcpEditingId);
+      if (idx >= 0) mcpState.servers[idx] = { ...mcpState.servers[idx], ...server, id: mcpEditingId };
+      else mcpState.servers.push(server);
+    } else {
+      mcpState.servers.push(server);
+    }
+    saveMcpState();
+    closeMcpEditor();
+  }
+
   if (api.onMcpData) {
     api.onMcpData((cfg) => {
-      if (chkMcp) chkMcp.checked = !!(cfg && cfg.enabled);
-      if (inMcpToken) inMcpToken.value = (cfg && cfg.feishu && cfg.feishu.token) || '';
+      mcpState = {
+        enabled: !!(cfg && cfg.enabled),
+        servers: (cfg && Array.isArray(cfg.servers)) ? cfg.servers : [],
+      };
+      renderMcp();
     });
   }
-  if (chkMcp && api.mcpSave) {
-    chkMcp.addEventListener('change', () => api.mcpSave({ enabled: chkMcp.checked }));
-  }
-  if (inMcpToken && api.mcpSave) {
-    const commitToken = () => api.mcpSave({ feishu: { token: inMcpToken.value } });
-    inMcpToken.addEventListener('change', commitToken);
-    inMcpToken.addEventListener('keydown', (e) => {
-      if (e.key === 'Enter') { e.preventDefault(); commitToken(); inMcpToken.blur(); }
+  if (chkMcpMaster) {
+    chkMcpMaster.addEventListener('change', () => {
+      mcpState.enabled = chkMcpMaster.checked;
+      saveMcpState();
     });
+  }
+  if (mcpList) {
+    mcpList.addEventListener('change', (e) => {
+      const cb = e.target && e.target.closest ? e.target.closest('input[type=checkbox][data-id]') : null;
+      if (!cb) return;
+      const s = mcpState.servers.find((x) => x.id === cb.getAttribute('data-id'));
+      if (!s) return;
+      s.enabled = cb.checked;
+      saveMcpState();
+    });
+    mcpList.addEventListener('click', (e) => {
+      const btn = e.target && e.target.closest ? e.target.closest('button[data-act]') : null;
+      if (!btn) return;
+      const id = btn.getAttribute('data-id');
+      const s = mcpState.servers.find((x) => x.id === id);
+      if (!s) return;
+      if (btn.getAttribute('data-act') === 'edit') openMcpEditor(s);
+      else if (btn.getAttribute('data-act') === 'delete') {
+        mcpState.servers = mcpState.servers.filter((x) => x.id !== id);
+        saveMcpState();
+      }
+    });
+  }
+  if (btnMcpAdd) btnMcpAdd.addEventListener('click', () => openMcpEditor(null));
+  if (mcpTpls) {
+    mcpTpls.addEventListener('click', (e) => {
+      const btn = e.target && e.target.closest ? e.target.closest('button[data-tpl]') : null;
+      if (!btn) return;
+      const tpl = MCP_TEMPLATES[btn.getAttribute('data-tpl')];
+      if (!tpl) return;
+      const existing = mcpState.servers.find((s) =>
+        s && (s.serverName === tpl.serverName || (tpl.serverName === 'feishu' &&
+          (s.id === 'feishu' || s.url === 'https://mcp.feishu.cn/mcp'))));
+      if (existing) { openMcpEditor(existing); return; }
+      openMcpEditor({ ...tpl, enabled: true });
+    });
+  }
+  if (mcpTransport) mcpTransport.addEventListener('change', toggleMcpFields);
+  if (mcpSaveBtn) mcpSaveBtn.addEventListener('click', saveMcpEditor);
+  if (mcpCancel) mcpCancel.addEventListener('click', closeMcpEditor);
+  if (mcpEditorClose) mcpEditorClose.addEventListener('click', closeMcpEditor);
+  if (mcpDelete) {
+    mcpDelete.addEventListener('click', () => {
+      if (!mcpEditingId) return;
+      mcpState.servers = mcpState.servers.filter((s) => s.id !== mcpEditingId);
+      saveMcpState();
+      closeMcpEditor();
+    });
+  }
+  if (mcpEditor) {
+    mcpEditor.addEventListener('click', (e) => {
+      if (e.target === mcpEditor) closeMcpEditor();
+    });
+  }
+  if (btnMcpInstall) {
+    btnMcpInstall.addEventListener('click', () => {
+      const flash = () => {
+        const old = btnMcpInstall.textContent;
+        btnMcpInstall.textContent = '已复制';
+        setTimeout(() => { btnMcpInstall.textContent = old; }, 1200);
+      };
+      if (api.mcpPath) {
+        api.mcpPath().then((p) => {
+          if (p && api.copyText) api.copyText(p);
+          flash();
+        }).catch(() => {});
+      } else if (api.copyText) {
+        api.copyText('');
+        flash();
+      }
+    });
+  }
+
+  // ================= SKILL 技能开关 =================
+  const skillList = document.getElementById('skillList');
+  const skillSummary = document.getElementById('skillSummary');
+  const btnSkillRescan = document.getElementById('btnSkillRescan');
+  const btnSkillOpenDir = document.getElementById('btnSkillOpenDir');
+  const chkSkillMaster = document.getElementById('chkSkillMaster');
+  let skillState = [];
+  let skillMaster = true; // 总开关：关 = 全部不再注入（不逐个改写各自的开关）
+
+  function renderSkills() {
+    if (!skillList || !skillSummary) return;
+    const list = Array.isArray(skillState) ? skillState : [];
+    const active = list.filter((s) => s && s.enabled).length;
+    skillSummary.textContent = skillMaster
+      ? ('已启用 ' + active + ' / ' + list.length)
+      : ('总开关已关 · 已启用 ' + active + ' / ' + list.length);
+    if (chkSkillMaster) chkSkillMaster.checked = skillMaster;
+    skillList.textContent = '';
+    if (list.length === 0) {
+      const empty = document.createElement('div');
+      empty.className = 'mcp-empty';
+      empty.textContent = 'skills/ 目录里还没有技能，点「打开技能目录」放一个 SKILL.md 进去';
+      skillList.appendChild(empty);
+      return;
+    }
+    for (const s of list) {
+      if (!s) continue;
+      const row = document.createElement('div');
+      row.className = 'mcp-row' + ((skillMaster && s.enabled) ? '' : ' off');
+      row.setAttribute('data-dir', s.dir); // 行自身带 dir：点击行/开关都能定位
+
+      const name = document.createElement('div');
+      name.className = 'mcp-name';
+      const title = document.createElement('div');
+      title.className = 'mcp-row-title';
+      title.textContent = s.name || s.dir;
+      const meta = document.createElement('div');
+      meta.className = 'mcp-meta';
+      meta.textContent = s.description || s.keywords || '';
+      meta.title = s.keywords || '';
+      name.appendChild(title);
+      name.appendChild(meta);
+
+      const badge = document.createElement('span');
+      badge.className = 'mcp-badge';
+      badge.textContent = (s.bodyChars || 0) >= 1000
+        ? Math.round(s.bodyChars / 100) / 10 + 'k 字'
+        : (s.bodyChars || 0) + ' 字';
+
+      // 开关：纯视觉 label（无 input），点击由容器 click 处理器按行 data-dir 翻转。
+      // 不用 input checkbox：透明窗口的点击转发链路上 label→input 的 activation 不可靠。
+      const sw = document.createElement('button');
+      sw.type = 'button';
+      sw.className = 'switch hit';
+      sw.setAttribute('aria-checked', String(!!s.enabled));
+      sw.setAttribute('data-dir', s.dir);
+      sw.dataset.on = s.enabled ? '1' : '0';
+      sw.title = '启用/停用 ' + (s.name || s.dir);
+      const slider = document.createElement('span');
+      slider.className = 'slider';
+      sw.appendChild(slider);
+
+      row.appendChild(name);
+      row.appendChild(badge);
+      row.appendChild(sw);
+      skillList.appendChild(row);
+    }
+  }
+
+  function loadSkillsList() {
+    if (!api.listSkills) return;
+    api.listSkills().then((list) => {
+      skillState = Array.isArray(list) ? list : [];
+      renderSkills();
+    }).catch(() => {});
+  }
+  if (skillList) {
+    // 点开关/点整行都能切换（事件委托到容器，按钮 type=button 零默认行为干扰）
+    skillList.addEventListener('click', (e) => {
+      const target = e.target && e.target.closest ? e.target.closest('.switch[data-dir]') : null;
+      if (!target) return;
+      const dir = target.getAttribute('data-dir');
+      if (!dir || !api.setSkillEnabled) return;
+      const goingOn = target.dataset.on !== '1';
+      // 乐观更新视觉，失败时回滚重渲染
+      target.dataset.on = goingOn ? '1' : '0';
+      target.setAttribute('aria-checked', String(goingOn));
+      api.setSkillEnabled(dir, goingOn).then((list) => {
+        skillState = Array.isArray(list) ? list : [];
+        renderSkills();
+      }).catch(() => { loadSkillsList(); });
+    });
+  }
+  if (chkSkillMaster) {
+    chkSkillMaster.addEventListener('change', () => {
+      skillMaster = chkSkillMaster.checked;
+      renderSkills();
+    });
+  }
+  if (btnSkillRescan) btnSkillRescan.addEventListener('click', loadSkillsList);
+  if (btnSkillOpenDir && api.openSkillsDir) {
+    btnSkillOpenDir.addEventListener('click', () => { api.openSkillsDir().catch(() => {}); });
   }
 
   // 语音热词输入（设置面板）：失焦或回车即保存
@@ -440,29 +845,43 @@
   }
 
   // 接收主进程 TTS 音频并播放（队列：上一条播完再播下一条）
+  // 分句改造后一条回答可能拆成 3 段；队列上限放宽到 12，新一轮开始由主进程发 audio-stop 整体清空。
   let audioQueue = [];
   let audioPlaying = false;
   const audioEl = new Audio();
+  audioEl.preload = 'auto';
   audioEl.addEventListener('ended', playNext);
+  // 真正出声时上报：主进程据此记录端到端首声延迟（[tts] play-start）
+  audioEl.addEventListener('playing', function () {
+    if (api.audioStarted) api.audioStarted();
+  });
   function playNext() {
     if (audioQueue.length === 0) { audioPlaying = false; return; }
     audioPlaying = true;
     audioEl.src = audioQueue.shift();
     audioEl.play().catch(() => { audioPlaying = false; });
   }
+  function stopAudio() {
+    audioQueue = [];
+    audioPlaying = false;
+    try { audioEl.pause(); } catch (_) {}
+    audioEl.removeAttribute('src');
+    try { audioEl.load(); } catch (_) {} // 中止尚未完成的 URL 下载
+  }
   if (api.onPanelAudio) {
     api.onPanelAudio(function (src) {
       if (!src) return;
       audioQueue.push(src);
-      if (audioQueue.length > 3) audioQueue = audioQueue.slice(-3); // 只留最近 3 条
+      if (audioQueue.length > 12) audioQueue = audioQueue.slice(-12);
       if (!audioPlaying) playNext();
     });
   }
+  if (api.onPanelAudioStop) api.onPanelAudioStop(stopAudio);
 
   q.addEventListener('keydown', function (e) {
     if (e.key === 'Enter') {
       const text = q.value.trim();
-      if (text) {
+      if (text || attachItems.length > 0) {
         api.submitQuestion(text);
         q.value = '';
         reply.classList.remove('show');
@@ -496,6 +915,8 @@
     reply.textContent = '';
     q.value = '';
     mode = 'hidden';
+    pendingResize = false;
+    pullAttachments();
     openSearch(true);
   });
 
@@ -509,6 +930,8 @@
       reply.textContent = '';
       q.value = '';
       mode = 'hidden';
+      pendingResize = false;
+      pullAttachments();
       openSearch(true);
     });
   }
@@ -555,10 +978,10 @@
         const brain = document.getElementById('metaBrain');
         const eye = document.getElementById('metaEye');
         if (brain) brain.innerHTML = m.brain
-          ? '<span class="pill ok">deepseek-flash ✓</span>'
+          ? '<span class="pill ok">deepseek-flash · 已配置</span>'
           : '<span class="pill no">未配置 Key</span>';
         if (eye) eye.innerHTML = m.eye
-          ? '<span class="pill ok">qwen3-vl-plus ✓</span>'
+          ? '<span class="pill ok">qwen3.8-max · 已配置</span>'
           : '<span class="pill no">未配置 Key</span>';
         // 开关真实状态同步（主进程为源，面板只反映；修复：重开后显示旧默认值）
         if (chkVoice && typeof m.voice === 'boolean') chkVoice.checked = m.voice;
@@ -594,12 +1017,14 @@
         tcReplace.style.display = d.hasAction ? '' : 'none';
         textcard.classList.add('show');
         cardMode = true;
+        reportHitRects(true);
       } catch (e) { /* 忽略坏数据 */ }
     });
     if (api.onTextCardHide) {
       api.onTextCardHide(function () {
         textcard.classList.remove('show');
         cardMode = false;
+        reportHitRects(true);
       });
     }
     if (tcReplace) tcReplace.addEventListener('click', () => api.textCardReplace());
@@ -612,27 +1037,41 @@
     chkAutoReplace.addEventListener('change', () => api.setAutoReplace(chkAutoReplace.checked));
   }
 
-  // ================= 透明区域点击穿透 =================
-  // 窗口是大透明区：dock 态只 .hit（圆钮）不穿透；面板态只面板可见区域（.panel/.hit）不穿透；
-  // 其余透明区穿透给下层应用。鼠标离开窗口无条件恢复穿透。
-  let ignoring = true;
-  function setIgnoring(v) {
-    if (v === ignoring) return;
-    ignoring = v;
-    if (api.setIgnore) api.setIgnore(v);
-  }
-  document.addEventListener('mousemove', (e) => {
-    const t = e.target;
-    let hit = false;
-    if (t && t.closest) {
-      // dock 已删：面板态（search/settings）与卡片态命中 .panel/.hit/#textcard 不穿透，
-      // 其余（含隐藏态残余鼠标事件）全穿透给下层应用
-      hit = !!t.closest('.hit') || !!t.closest('.panel') || (cardMode && !!t.closest('#textcard'));
+  // ================= 点击区域上报（主进程按光标位置切换穿透） =================
+  // 不再依赖 Windows 的 forward mousemove 转发（多屏/不同缩放下会丢事件，
+  // 表现为主屏上的面板点不动、副屏正常）。这里只上报「当前可见卡片」的矩形，
+  // 主进程 25ms 采样光标位置，决定接收点击还是穿透。
+  let lastHitJson = '';
+  function computeHitRects() {
+    const rects = [];
+    const el = mode === 'search' ? searchPanel : mode === 'settings' ? settingsPanel : null;
+    if (el && el.classList.contains('visible')) {
+      const r = el.getBoundingClientRect();
+      if (r.width > 1 && r.height > 1) {
+        rects.push({ x: r.left, y: r.top, width: r.width, height: r.height });
+      }
     }
-    setIgnoring(!hit);
-  }, { passive: true });
-  document.addEventListener('mouseleave', () => {
-    setIgnoring(true);
-  });
-  setIgnoring(true);
+    if (cardMode && textcard) {
+      const r = textcard.getBoundingClientRect();
+      if (r.width > 1 && r.height > 1) {
+        rects.push({ x: r.left, y: r.top, width: r.width, height: r.height });
+      }
+    }
+    return rects;
+  }
+  function reportHitRects(force) {
+    if (!api.setHitRects) return;
+    const rects = computeHitRects();
+    const json = JSON.stringify(rects);
+    if (!force && json === lastHitJson) return;
+    lastHitJson = json;
+    api.setHitRects(rects);
+  }
+  // 动画/测量期间尺寸连续变化：120ms 兜底上报一次
+  setInterval(function () {
+    if (mode !== 'hidden' || cardMode) reportHitRects(false);
+  }, 120);
+  reportHitRects(true);
+
+  pullAttachments(); // 初始同步一次附件快照
 })();

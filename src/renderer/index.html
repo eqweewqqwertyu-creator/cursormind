@@ -3,13 +3,14 @@
 <head>
   <meta charset="UTF-8" />
   <title>cursormind overlay</title>
+  <link rel="stylesheet" href="./theme.css" />
   <style>
     html, body {
       margin: 0;
       padding: 0;
       overflow: hidden;
       background: transparent;
-      font-family: "Microsoft YaHei", "Segoe UI", sans-serif;
+      font-family: var(--font);
     }
     #stage {
       position: fixed;
@@ -17,138 +18,108 @@
       top: 0;
       display: block;
       pointer-events: none;
-      z-index: 3; /* 描边/气泡在球（z-index 2）之上 */
+      z-index: 3; /* 拖尾/高亮层；精灵星芒 z-index 4 压在其上 */
     }
 
-    /* ================= 悬浮智能球（iOS Liquid Glass 分层体系） =================
+    /* ================= 悬浮精灵（白底扁平体系） =================
        定位：left/top=0 + margin 让元素中心对齐 (0,0)，transform 由 JS 每帧写。
-       三形态：ball（跟随星芒）/ capsule（语音胶囊）/ rect（指路透镜，JS 设尺寸）。
-
-       玻璃分层（移植 rdev/liquid-glass-react 分层 + shuding/liquid-glass 折射内核）：
-       .glass-body  backdrop 折射体：lg-cursor.js 挂 SVG 位移滤镜 + 磨砂链
-                     （blur/contrast/brightness/saturate），透过玻璃看到的是
-                     窗口背后真实屏幕内容的折射 —— Electron 透明窗口的天然优势。
-       ::after/::before  specular 双环：mask XOR 挖空环 + 白渐变，screen/overlay
-                     双混合叠出 iOS 玻璃的镜面高光边。
-       #spark       星芒本体（Gemini Magic Point 四角星曲线，矢量顶层）。
-    */
+       三形态：ball（蓝色星芒跟随）/ capsule（白色语音胶囊）/ rect（蓝色指路环，JS 设尺寸）。
+       无玻璃、无折射、无截屏实层：星芒是装饰，胶囊/气泡是实色白卡。 */
     #orb {
       position: fixed;
       left: 0;
       top: 0;
-      width: calc(var(--orb-d, 22px));
-      height: calc(var(--orb-d, 22px));
-      margin-left: calc(var(--orb-d, 22px) / -2);
-      margin-top: calc(var(--orb-d, 22px) / -2);
-      border-radius: 50%; /* JS 按形态改写（ball 50% / capsule 22px / rect 12px）；glass-body 靠 inherit 成形 */
+      width: 22px;
+      height: 22px;
+      margin-left: -11px;
+      margin-top: -11px;
+      border-radius: 50%; /* JS 按形态改写（ball 50% / capsule 22px / rect 12px） */
+      opacity: 0; /* 默认隐藏，三态 class 显式开启 */
       transition:
+        opacity 0.2s ease,
         width 0.35s cubic-bezier(0.22, 1, 0.36, 1),
         height 0.35s cubic-bezier(0.22, 1, 0.36, 1),
         border-radius 0.35s cubic-bezier(0.22, 1, 0.36, 1);
-      will-change: transform, width, height;
+      /* 只提升 transform：width/height 的 will-change 会让每次形变多一层栅格化 */
+      will-change: transform;
       pointer-events: none;
-      z-index: 2;
+      z-index: 4; /* 压住拖尾层（#stage z3），星芒不被墨迹盖住 */
     }
-    /* ---- 折射背景实层：主进程截屏喂图（同 panel 玻璃机制）。
-       透明窗口里 backdrop-filter 采不到桌面（Chromium 只采本页合成树），
-       真磨砂/折射必须由实层承载：球态纯磨砂，胶囊态叠 LiquidGlass 折射链 ---- */
-    .backdrop {
-      position: absolute;
-      inset: 0;
-      border-radius: inherit;
-      background-repeat: no-repeat;
-      pointer-events: none;
-    }
-    /* ---- 折射玻璃体（背景实层由 JS 喂截屏 + 挂滤镜；orb/气泡共用） ---- */
-    .glass-body {
-      position: absolute;
-      inset: 0;
-      border-radius: inherit;
-      overflow: hidden;
-      background: rgba(255, 255, 255, 0.2); /* iOS 透白染色 */
-      box-shadow:
-        0 8px 24px rgba(40, 60, 100, 0.28),
-        0 1px 4px rgba(0, 0, 0, 0.12),
-        inset 0 1px 3px rgba(255, 255, 255, 0.35),
-        inset 0 -1px 4px rgba(0, 0, 0, 0.06);
-      pointer-events: none;
-    }
-    /* specular 环 1（screen 混合）：挖空环 + 135° 白渐变 —— iOS 玻璃的镜面边 */
-    .glass-body::after {
-      content: '';
-      position: absolute;
-      inset: 0;
-      border-radius: inherit;
-      padding: 1.5px;
-      -webkit-mask: linear-gradient(#000 0 0) content-box, linear-gradient(#000 0 0);
-      -webkit-mask-composite: xor;
-      background: linear-gradient(135deg,
-        rgba(255, 255, 255, 0) 0%,
-        rgba(255, 255, 255, 0.28) 40%,
-        rgba(255, 255, 255, 0.55) 70%,
-        rgba(255, 255, 255, 0) 100%);
-      mix-blend-mode: screen;
-      opacity: 0.75;
-      pointer-events: none;
-    }
-    /* specular 环 2（overlay 混合，更强）：rdev Border layer 2 */
-    .glass-body::before {
-      content: '';
-      position: absolute;
-      inset: 0;
-      border-radius: inherit;
-      padding: 1.5px;
-      -webkit-mask: linear-gradient(#000 0 0) content-box, linear-gradient(#000 0 0);
-      -webkit-mask-composite: xor;
-      background: linear-gradient(135deg,
-        rgba(255, 255, 255, 0) 0%,
-        rgba(255, 255, 255, 0.45) 40%,
-        rgba(255, 255, 255, 0.75) 70%,
-        rgba(255, 255, 255, 0) 100%);
-      mix-blend-mode: overlay;
-      opacity: 0.5;
-      pointer-events: none;
-    }
-    /* ---- 星芒（ball 态顶层）：待机 3s 呼吸；忙态缓旋 ---- */
+    #orb.ball, #orb.capsule, #orb.rect { opacity: 1; }
+    #orb.ball { background: transparent; border: none; box-shadow: none; }
+    /* 光标 UI 小样：星芒/胶囊/附件浮条都让位给系统自定义光标 + 辉光 */
+    body.cursor-glow-only #orb.ball { opacity: 0 !important; }
+    body.cursor-glow-only #orb.capsule { display: none !important; }
+    body.cursor-glow-only #attachstrip { display: none !important; }
+    /* ---- 星芒（ball 态）：纯色蓝，待机 3s 呼吸；思考时缓旋 ---- */
     #spark {
       display: block;
       position: absolute;
       inset: 0;
+      color: var(--accent);
       opacity: 1;
-      transition: opacity 0.3s ease;
-      animation: spark-breathe 3s ease-in-out infinite;
-      filter: drop-shadow(0 1px 3px rgba(40, 60, 100, 0.35));
+      transition: opacity 0.25s ease;
+      /* 性能：不再常驻呼吸动画 + drop-shadow 滤镜。
+         二者会让 120Hz 屏上的透明置顶窗每帧重新栅格化/合成，鼠标停在桌面上时
+         持续抢占 DWM 合成资源（桌面卡顿根因）。星芒改静态，忙碌时才旋转。 */
     }
     #orb.busy #spark { animation: spark-spin 2.6s linear infinite; }
     #orb.capsule #spark,
     #orb.rect #spark { opacity: 0; animation: none; }
-    @keyframes spark-breathe {
-      0%, 100% { transform: scale(0.93); opacity: 0.85; }
-      50% { transform: scale(1); opacity: 1; }
-    }
     @keyframes spark-spin { to { transform: rotate(360deg); } }
-    /* ---- 胶囊态（语音）：玻璃体拉伸成胶囊 + 音量光环 ---- */
-    #orb.capsule .glass-body {
-      border-radius: 22px;
-      background: rgba(255, 255, 255, 0.1);
-    }
+    /* ---- 胶囊态（语音）：白卡 + 细边 + 轻阴影 ---- */
     #orb.capsule {
-      border-radius: 22px;
-      /* 音量光环双层：外圈随音量膨胀，内圈随音量提亮 */
-      box-shadow:
-        0 0 calc(4px + var(--vol, 0) * 26px) rgba(150, 180, 225, calc(0.18 + var(--vol, 0) * 0.32)),
-        0 0 9px rgba(160, 190, 235, calc(0.15 + var(--vol, 0) * 0.5));
+      border-radius: var(--r-md);
+      background: var(--surface);
+      border: 1px solid var(--line);
+      box-shadow: var(--shadow-card);
+      overflow: hidden; /* 声波/识别文本裁进圆角 */
     }
-    /* 指路透镜态：「纯透明镜片」——中心零模糊零折射零染色（真实桌面像素级直透，
-       目标 100% 清晰），玻璃性格只在边缘：specular 镜面环 + 白描边环负责「指」 */
+    /* ---- 指路环：2px 蓝环 + 2px 白外描边（白/深壁纸都可读），中心完全透明 ---- */
     #orb.rect {
-      border: 1.5px solid rgba(255, 255, 255, 0.95);
-      box-shadow:
-        0 0 0 1px rgba(255, 255, 255, 0.4),
-        0 0 24px rgba(255, 255, 255, 0.35),
-        0 4px 14px rgba(40, 60, 100, 0.16);
+      border: 2px solid var(--accent);
+      box-shadow: 0 0 0 2px rgba(255, 255, 255, 0.92);
     }
-    #orb.rect .glass-body { background: transparent; }
+    /* ---- 语音附件浮条（胶囊上方；只展示、不可点，overlay 穿透） ---- */
+    #attachstrip {
+      position: fixed;
+      left: 0; top: 0;
+      display: none;
+      align-items: center;
+      gap: 6px;
+      padding: 4px;
+      background: var(--surface);
+      border: 1px solid var(--line);
+      border-radius: var(--r-md);
+      box-shadow: var(--shadow-sm);
+      pointer-events: none;
+      z-index: 5;
+      will-change: transform;
+    }
+    #attachstrip.show { display: flex; }
+    .astrip-thumb {
+      width: 44px; height: 44px;
+      flex: none;
+      border-radius: var(--r-sm);
+      overflow: hidden;
+      background: var(--bg);
+      border: 1px solid var(--line);
+    }
+    .astrip-thumb img { width: 100%; height: 100%; object-fit: cover; display: block; }
+    .astrip-thumb.pending {
+      background: var(--bg-soft);
+      border-style: dashed;
+      animation: v-pulse 1.2s ease-in-out infinite;
+    }
+    @keyframes v-pulse { 0%, 100% { opacity: 0.55; } 50% { opacity: 1; } }
+    /* 实时截图兜底：整层隐藏（正常走预热帧，不用这里） */
+    body.capturing #orb,
+    body.capturing #stage,
+    body.capturing #attachstrip,
+    body.capturing #bubble,
+    body.capturing #thinkbubble { visibility: hidden !important; }
+    /* 预热帧采集：只藏 ball 态星芒，胶囊/面板照常出现 */
+    body.warm-capture #orb.ball { opacity: 0 !important; transition: none !important; }
     #wave {
       display: block;
       position: absolute;
@@ -173,39 +144,61 @@
       overflow: hidden;
       white-space: nowrap;
       text-overflow: ellipsis;
-      font-size: 13px;
-      line-height: 1.2;
-      color: #3F3F46;
+      font-size: 12px;
+      line-height: 1.3;
+      color: var(--ink);
       text-align: center;
-      font-family: "Microsoft YaHei", "Segoe UI", sans-serif;
+      font-family: var(--font);
       pointer-events: none;
       z-index: 3;
     }
     #orb.capsule #stt { display: block; }
 
-    /* ================= 指路/思考文字气泡（玻璃 DOM；原 canvas 绘制已废） ================= */
+    /* ================= 指路/思考文字气泡（白底扁平卡） ================= */
     #bubble, #thinkbubble {
       position: fixed;
       left: 0;
       top: 0;
       display: none;
-      border-radius: 12px;
-      z-index: 4;
+      background: var(--bg);
+      border: 1px solid var(--line);
+      border-radius: var(--r-md);
+      box-shadow: var(--shadow);
+      z-index: 6;
       pointer-events: none;
-      font-family: "Microsoft YaHei", "Segoe UI", sans-serif;
+      font-family: var(--font);
       will-change: transform;
     }
     #bubble {
-      padding: 9px 14px;
-      font-size: 15px;
+      padding: 8px 12px;
+      font-size: 14px;
       font-weight: 500;
-      color: #3F3F46;
-      white-space: nowrap;
-      text-shadow: 0 1px 2px rgba(255, 255, 255, 0.55);
+      line-height: var(--lh-body);
+      color: var(--ink);
+      white-space: normal;
+      width: fit-content; /* 短回复按内容收窄；到 max-width 后折行 */
+      border-radius: var(--r-md);
+      /* 回复卡：随词增长并按行折行；超高后卡内平滑跟随最新一行 */
+      max-width: min(360px, calc(100vw - 32px));
+      max-height: 216px;
+      overflow-x: hidden;
+      overflow-y: auto;
+      overflow-anchor: none;
+      overscroll-behavior: contain;
+      scrollbar-width: none;
     }
-    #bubble .btxt { position: relative; z-index: 2; }
-    /* 逐词浮现（打字机节奏）：词 span 阶梯淡入 56ms/词、单词 0.18s 缓出；
-       只动 opacity/transform 不动布局 → 气泡测量/折射链/背板不受影响 */
+    #bubble::-webkit-scrollbar { width: 0; height: 0; }
+    #bubble .btxt {
+      position: relative;
+      z-index: 2;
+      display: block;
+      flex: none;
+      min-width: 0;
+      white-space: normal;
+      word-break: break-word;
+    }
+    /* 逐词浮现（打字机节奏）：词 span 逐个插入时淡入；
+       只动 opacity/transform 不动布局 → 气泡测量不受影响 */
     #bubble .btxt .bw {
       display: inline-block;
       opacity: 0;
@@ -213,18 +206,50 @@
       animation: bw-in .18s ease-out forwards;
     }
     @keyframes bw-in { to { opacity: 1; transform: none; } }
+
+    /* 行尾打字点：复刻思考气泡的三点，挂在已浮现文字末尾——
+       文字每折一行，点就跟到那一行行末（「打字点延伸到每一行」）。 */
+    #bubble .bubble-caret {
+      display: inline-flex;
+      align-items: center;
+      gap: 3px;
+      height: 1em;
+      margin-left: 4px;
+      vertical-align: middle;
+      pointer-events: none;
+      transition: opacity 0.24s ease;
+    }
+    #bubble .bubble-caret i {
+      width: 4px;
+      height: 4px;
+      border-radius: 50%;
+      background: var(--accent);
+      opacity: 0.28;
+      animation: bubble-caret-dot 1.2s ease-in-out infinite;
+    }
+    #bubble .bubble-caret i:nth-child(2) { animation-delay: 0.18s; }
+    #bubble .bubble-caret i:nth-child(3) { animation-delay: 0.36s; }
+    #bubble .bubble-caret.done { opacity: 0; }
+    #bubble .bubble-caret.done i { animation: none; }
+    @keyframes bubble-caret-dot {
+      0%, 100% { opacity: 0.25; transform: translateY(0); }
+      50% { opacity: 1; transform: translateY(-2px); }
+    }
+    @media (prefers-reduced-motion: reduce) {
+      #bubble .btxt .bw { animation: none; opacity: 1; transform: none; }
+      #bubble .bubble-caret i { animation: none; opacity: 0.6; }
+    }
     #thinkbubble {
       align-items: center;
       gap: 10px;
       padding: 8px 14px;
       font-size: 12px;
-      color: #5A6982;
-      text-shadow: 0 1px 2px rgba(255, 255, 255, 0.55);
+      color: var(--ink-2);
     }
     #thinkbubble .dots { position: relative; z-index: 2; display: flex; gap: 5px; }
     #thinkbubble .dots i {
       width: 6px; height: 6px; border-radius: 50%;
-      background: #7C93B8;
+      background: var(--accent);
       animation: think-dot 1.2s ease-in-out infinite;
     }
     #thinkbubble .dots i:nth-child(2) { animation-delay: 0.18s; }
@@ -237,42 +262,26 @@
   </style>
 </head>
 <body>
-  <!-- 悬浮球（iOS 液态玻璃：截屏实层折射 + specular 双环 + 星芒 + 声波 + 识别文本） -->
-  <div id="orb">
-    <div class="glass-body"><div class="backdrop"></div></div>
+  <!-- 悬浮精灵（蓝色星芒 + 语音胶囊；白底扁平，无玻璃实层） -->
+  <div id="orb" class="ball">
     <svg id="spark" viewBox="0 0 52 52" aria-hidden="true">
-      <defs>
-        <!-- 白玻璃材质：冷调高光 → 暖调尾部（玻璃对光的微妙色散，不破坏纯白体系） -->
-        <radialGradient id="sparkFill" cx="35%" cy="28%" r="85%">
-          <stop offset="0%" stop-color="#FFFFFF" />
-          <stop offset="45%" stop-color="rgba(248, 251, 255, 0.97)" />
-          <stop offset="75%" stop-color="rgba(233, 241, 252, 0.93)" />
-          <stop offset="100%" stop-color="rgba(222, 234, 250, 0.9)" />
-        </radialGradient>
-        <!-- 星芒内部高光：左上白核向外淡出 -->
-        <radialGradient id="sparkGlow" cx="38%" cy="30%" r="62%">
-          <stop offset="0%" stop-color="rgba(255, 255, 255, 0.95)" />
-          <stop offset="70%" stop-color="rgba(255, 255, 255, 0)" />
-        </radialGradient>
-      </defs>
-      <!-- Gemini 四角星曲线（ Magic Point 同源形态，玻璃化重绘） -->
+      <!-- Gemini 四角星曲线（Magic Point 同源形态），纯色填充 -->
       <path d="M23.554 41.2204C24.92 44.3354 25.603 47.6638 25.603 51.2055C25.603 47.6638 26.264 44.3354 27.587 41.2204C28.952 38.1054 30.787 35.3958 33.091 33.0916C35.396 30.7873 38.105 28.9738 41.22 27.651C44.335 26.2855 47.664 25.6028 51.205 25.6028C47.664 25.6028 44.335 24.9414 41.22 23.6185C38.105 22.2531 35.396 20.4182 33.091 18.114C30.787 15.8097 28.952 13.1001 27.587 9.98507C26.264 6.87007 25.603 3.54171 25.603 0C25.603 3.54171 24.92 6.87007 23.554 9.98507C22.232 13.1001 20.418 15.8097 18.114 18.114C15.81 20.4182 13.1 22.2531 9.985 23.6185C6.87 24.9414 3.542 25.6028 0 25.6028C3.542 25.6028 6.87 26.2855 9.985 27.651C13.1 28.9738 15.81 30.7873 18.114 33.0916C20.418 35.3958 22.232 38.1054 23.554 41.2204Z"
-            fill="url(#sparkFill)" stroke="rgba(124, 147, 184, 0.5)" stroke-width="1.1" />
-      <path d="M23.554 41.2204C24.92 44.3354 25.603 47.6638 25.603 51.2055C25.603 47.6638 26.264 44.3354 27.587 41.2204C28.952 38.1054 30.787 35.3958 33.091 33.0916C35.396 30.7873 38.105 28.9738 41.22 27.651C44.335 26.2855 47.664 25.6028 51.205 25.6028C47.664 25.6028 44.335 24.9414 41.22 23.6185C38.105 22.2531 35.396 20.4182 33.091 18.114C30.787 15.8097 28.952 13.1001 27.587 9.98507C26.264 6.87007 25.603 3.54171 25.603 0C25.603 3.54171 24.92 6.87007 23.554 9.98507C22.232 13.1001 20.418 15.8097 18.114 18.114C15.81 20.4182 13.1 22.2531 9.985 23.6185C6.87 24.9414 3.542 25.6028 0 25.6028C3.542 25.6028 6.87 26.2855 9.985 27.651C13.1 28.9738 15.81 30.7873 18.114 33.0916C20.418 35.3958 22.232 38.1054 23.554 41.2204Z"
-            fill="url(#sparkGlow)" />
+            fill="currentColor" />
     </svg>
     <canvas id="wave"></canvas>
     <div id="stt"></div>
   </div>
-  <!-- 指路层：用户画圈笔迹（气泡已迁玻璃 DOM） -->
+  <!-- 语音态附件浮条（在胶囊上方；只展示，不可点） -->
+  <div id="attachstrip" aria-hidden="true"></div>
+  <!-- 指路层：用户画圈笔迹 -->
   <canvas id="stage"></canvas>
 
-  <!-- 指路文字气泡（玻璃 DOM：磨砂+折射+镜面环；贴鼠标右下/圈上方，随帧跟随） -->
-  <div id="bubble"><div class="glass-body"><div class="backdrop"></div></div><span class="btxt"></span></div>
-  <!-- 思考气泡（玻璃 DOM：三点跳动 + 可选文字，悬在精灵上方） -->
-  <div id="thinkbubble"><div class="glass-body"><div class="backdrop"></div></div><span class="dots"><i></i><i></i><i></i></span><span class="btxt"></span></div>
+  <!-- 指路文字气泡（白底扁平卡；贴鼠标右下/圈上方，随帧跟随） -->
+  <div id="bubble"><span class="btxt"></span></div>
+  <!-- 思考气泡（三点跳动 + 可选文字，悬在精灵上方） -->
+  <div id="thinkbubble"><span class="dots"><i></i><i></i><i></i></span><span class="btxt"></span></div>
 
-  <script src="./liquid-glass.js"></script>
   <script src="./renderer.js"></script>
 </body>
 </html>

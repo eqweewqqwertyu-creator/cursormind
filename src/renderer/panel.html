@@ -3,6 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <title>cursormind panel</title>
+  <link rel="stylesheet" href="./theme.css" />
   <style>
     html, body {
       margin: 0;
@@ -20,9 +21,7 @@
     }
 
     /* ---------- Morph 面板（搜索 / 设置 共用形态）：从底部中央小圆点展开 ----------
-       液态玻璃（用户 glass.html 方案移植）：磨砂 + 顶部高光 + 鼠标聚光 + 双色差层 + 弹性拉扯。
-       背景实层用主进程截屏（透明窗口取不到桌面像素，tint/chroma 的 backdrop-filter 以它为磨砂源）。
-       橙色已退场，仅保留在会改写用户内容的动作上（textcard 替换）。 */
+       白底扁平卡：实色面 + 1px 细边 + 中性阴影，无磨砂/折射/高光/截屏实层。 */
     .panel {
       position: absolute;
       bottom: 0;
@@ -30,79 +29,14 @@
       width: 56px;
       height: 56px;
       border-radius: 28px;
-      background: transparent; /* 背景由玻璃层叠出，容器本体透明 */
-      border: 1px solid rgba(255, 255, 255, 0.18);
-      box-shadow:
-        0 0 24px rgba(160, 190, 235, 0.35),
-        0 6px 20px rgba(40, 60, 100, 0.14);
+      background: var(--bg);
+      border: 1px solid var(--line);
+      box-shadow: var(--shadow);
       overflow: hidden;
       visibility: hidden;
-      isolation: isolate; /* 圈定 mix-blend 作用域（glass.html 同款） */
       will-change: width, height, border-radius, transform;
     }
     .panel.visible { visibility: visible; }
-
-    /* 背景实层：桌面截屏（tint/chroma 磨砂的采样源） */
-    .lg-bg {
-      position: absolute;
-      inset: 0;
-      background-size: cover;
-      background-position: center bottom;
-      opacity: 0; /* 拿到截屏前隐藏，避免黑底 */
-      transition: opacity 0.2s ease;
-    }
-    .lg-bg.ready { opacity: 1; }
-
-    /* 乳白玻璃层（glass.html rect-white：rgba(255,255,255,.78) + blur 18） */
-    .lg-tint {
-      position: absolute;
-      inset: 0;
-      background: rgba(255, 255, 255, 0.78);
-      backdrop-filter: blur(18px);
-      -webkit-backdrop-filter: blur(18px);
-    }
-
-    /* 色差层：screen 混合 + 色相偏移，随鼠标错位 ±1.1px 出彩色镶边（glass.html .chroma） */
-    .chroma {
-      position: absolute;
-      inset: 0;
-      border-radius: inherit;
-      background: rgba(255, 255, 255, 0.6);
-      backdrop-filter: blur(18px);
-      -webkit-backdrop-filter: blur(18px);
-      border: 1px solid rgba(255, 255, 255, 0.12);
-      pointer-events: none;
-      mix-blend-mode: screen;
-      z-index: 2;
-    }
-    .chroma-r { filter: saturate(1.4) hue-rotate(-20deg); }
-    .chroma-b { filter: saturate(1.4) hue-rotate(140deg); }
-
-    /* 固定顶部高光（glass.html .liquid-glass::before 同款） */
-    .panel::before {
-      content: "";
-      position: absolute;
-      inset: 0;
-      border-radius: inherit;
-      background: linear-gradient(180deg, rgba(255, 255, 255, 0.28) 0%, rgba(255, 255, 255, 0) 45%);
-      pointer-events: none;
-      z-index: 3;
-    }
-
-    /* 鼠标动态聚光（glass.html .spot-light 同款） */
-    .spot-light {
-      position: absolute;
-      width: 160px;
-      height: 160px;
-      border-radius: 50%;
-      background: radial-gradient(circle, rgba(255, 255, 255, 0.35) 0%, rgba(255, 255, 255, 0) 70%);
-      transform: translate(-50%, -50%);
-      pointer-events: none;
-      z-index: 4;
-      opacity: 0;
-      transition: opacity 0.25s ease;
-    }
-    .panel:hover .spot-light { opacity: 1; }
 
     .panel-inner {
       position: absolute;
@@ -121,6 +55,56 @@
     .panel.compact .reply { display: none !important; }
     .panel.compact #reset { display: none; }
     .panel.compact .askrow { padding: 12px 14px; }
+
+
+    /* ---------- 图片附件行（圈选/本地文件） ---------- */
+    .attach-row {
+      display: none;
+      flex: none;
+      gap: 8px;
+      padding: 10px 12px 0;
+      overflow-x: auto;
+      overflow-y: hidden;
+    }
+    .attach-row.show { display: flex; }
+    .attach-row::-webkit-scrollbar { height: 0; }
+    .att {
+      position: relative;
+      flex: 0 0 64px;
+      width: 64px; height: 64px;
+      border-radius: 12px;
+      overflow: hidden;
+      background: var(--bg-soft);
+      border: 1px solid var(--line);
+    }
+    .att img { width: 100%; height: 100%; object-fit: cover; display: block; }
+    .att-x {
+      position: absolute;
+      top: 4px; right: 4px;
+      width: 18px; height: 18px;
+      border-radius: 50%;
+      border: 1px solid var(--bg);
+      background: rgba(17, 17, 26, 0.72);
+      color: #fff;
+      font-size: 12px; line-height: 1;
+      display: flex; align-items: center; justify-content: center;
+      cursor: pointer;
+      padding: 0;
+      font-family: inherit;
+      transition: background 0.15s ease;
+    }
+    .att-x:hover { background: var(--danger); }
+    .att-x svg { width: 10px; height: 10px; stroke: currentColor; fill: none; stroke-width: 2; stroke-linecap: round; }
+    .att.pending img { display: none; }
+    .att.pending::after {
+      content: '';
+      position: absolute;
+      inset: 22px;
+      border: 2px solid var(--accent);
+      border-radius: 50%;
+      animation: att-spin 0.8s linear infinite;
+    }
+    @keyframes att-spin { to { transform: rotate(360deg); } }
     #quickRow {
       display: none;
       flex: none;
@@ -132,105 +116,124 @@
     .quick-btn {
       flex: 1;
       min-width: 0;
-      border: 1px solid rgba(255, 255, 255, 0.55);
-      background: rgba(255, 255, 255, 0.35);
-      border-radius: 999px;
+      border: 1px solid transparent;
+      background: var(--sunken);
+      border-radius: var(--r-pill);
       padding: 6px 10px;
-      font-size: 11.5px;
-      color: #5A6982;
+      font-size: 12px;
+      color: var(--ink-2);
       cursor: pointer;
       font-family: inherit;
       white-space: nowrap;
       overflow: hidden;
       text-overflow: ellipsis;
-      transition: all 0.15s ease;
+      transition: background-color var(--dur-fast) var(--ease), color var(--dur-fast) var(--ease);
     }
-    .quick-btn:hover { background: rgba(124, 147, 184, 0.22); border-color: rgba(124, 147, 184, 0.5); }
-    /* 发送按钮（Gemini 式：输入框右端向右箭头） */
+    .quick-btn:hover { background: var(--bg-hover); color: var(--ink); }
+    /* 发送按钮（输入框右端蓝色圆钮 + 白色箭头） */
     .send-btn {
       flex: none;
       width: 34px;
       height: 34px;
       border-radius: 50%;
-      border: 1.5px solid #E8E8E8;
-      background: #FAFAFA;
-      color: #8C8C8C;
-      font-size: 16px;
+      border: none;
+      background: var(--accent);
+      color: #fff;
       line-height: 1;
       cursor: pointer;
       display: flex;
       align-items: center;
       justify-content: center;
-      transition: all 0.15s ease;
+      transition: background-color var(--dur-fast) var(--ease), border-color var(--dur-fast) var(--ease), color var(--dur-fast) var(--ease);
       font-family: inherit;
       padding: 0;
     }
-    .send-btn:hover { border-color: #7C93B8; background: #7C93B8; color: #fff; }
+    .send-btn svg { width: 16px; height: 16px; fill: currentColor; }
+    .send-btn:hover { background: var(--accent-hover); }
 
     .reply {
       display: none;
-      padding: 12px 16px;
-      max-height: 190px;
+      flex: none;
+      padding: 14px 16px;
+      max-height: 360px;
       overflow-y: auto;
-      font-size: 13.5px;
-      line-height: 1.6;
-      color: #1A1A1A;
+      font-size: 17px;
+      line-height: var(--lh-loose);
+      color: var(--ink);
       word-break: break-word;
-      border-bottom: 1px solid rgba(0, 0, 0, 0.06);
+      border-bottom: 1px solid var(--line);
     }
     .reply.show { display: block; }
 
     .askrow {
       display: flex;
       align-items: center;
-      gap: 10px;
-      padding: 14px 16px;
+      gap: 8px;
+      margin: 8px;
+      padding: 9px 10px;
       flex: none;
+      background: var(--sunken);
+      border-radius: var(--r-md);
     }
     .mark {
       flex: none;
       width: 28px; height: 28px;
       border-radius: 50%;
-      background: rgba(124, 147, 184, 0.18);
-      border: 1px solid rgba(124, 147, 184, 0.3);
+      background: var(--accent-soft);
+      border: none;
       display: flex; align-items: center; justify-content: center;
+      cursor: pointer;
+      padding: 0;
+      transition: background 0.15s ease;
     }
+    .mark:hover { background: #dde8ff; }
     .mark svg {
       width: 15px; height: 15px;
-      stroke: #5A6982; fill: none; stroke-width: 2.4;
+      stroke: var(--accent); fill: none; stroke-width: 2.4;
       stroke-linecap: round; stroke-linejoin: round;
     }
     input#q {
       flex: 1;
+      min-width: 0;
       border: none; outline: none;
       background: transparent;
-      font-size: 16px;
-      color: #1A1A1A;
+      font-size: 17px;
+      color: var(--ink);
+      caret-color: var(--accent);
       padding: 4px 0;
+      font-family: inherit;
     }
-    input#q::placeholder { color: #9A9A9A; }
+    input#q::placeholder { color: var(--ink-3); }
     .reset-btn {
       flex: none;
       width: 30px; height: 30px;
-      border: 1.5px solid #E8E8E8;
+      border: 1px solid var(--line);
       border-radius: 50%;
-      background: #FAFAFA;
-      color: #8C8C8C;
+      background: var(--bg);
+      color: var(--ink-2);
       font-size: 14px;
       display: flex; align-items: center; justify-content: center;
       cursor: pointer;
-      transition: all 0.15s ease;
+      transition: background-color var(--dur-fast) var(--ease), border-color var(--dur-fast) var(--ease), color var(--dur-fast) var(--ease);
     }
     .reset-btn:hover {
-      border-color: #7C93B8;
-      color: #5A6982;
-      background: rgba(124, 147, 184, 0.12);
-      transform: rotate(-120deg);
+      border-color: var(--line-strong);
+      color: var(--ink);
+      background: var(--bg-hover);
+    }
+    .reset-btn svg {
+      width: 14px;
+      height: 14px;
+      stroke: currentColor;
+      fill: none;
+      stroke-width: 1.8;
+      stroke-linecap: round;
+      stroke-linejoin: round;
     }
 
     /* ---------- 设置面板内容 ---------- */
     .settings {
-      padding: 16px 18px;
+      padding: 16px;
       display: flex;
       flex-direction: column;
       gap: 12px;
@@ -239,7 +242,7 @@
     .settings h3 {
       margin: 0 0 2px;
       font-size: 14px;
-      color: #1A1A1A;
+      color: var(--ink);
       display: flex;
       align-items: center;
       gap: 8px;
@@ -247,8 +250,8 @@
     .settings h3 .tag {
       font-size: 10px;
       font-weight: normal;
-      color: #8C8C8C;
-      border: 1px solid rgba(140, 140, 140, 0.35);
+      color: var(--ink-3);
+      border: 1px solid var(--line-strong);
       padding: 1px 7px;
       border-radius: 999px;
     }
@@ -256,42 +259,42 @@
       display: flex;
       align-items: center;
       justify-content: space-between;
-      font-size: 12.5px;
-      color: #444;
-      gap: 10px;
+      font-size: 14px;
+      color: var(--ink-2);
+      gap: 8px;
     }
-    .row .k { color: #8C8C8C; }
+    .row .k { color: var(--ink-2); }
     .row .v { display: flex; align-items: center; gap: 6px; }
-    .row.hint { justify-content: flex-start; font-size: 11.5px; color: #B0B0B0; }
-    .row.hint .k { color: #B0B0B0; }
+    .row.hint { justify-content: flex-start; font-size: 12px; color: var(--ink-3); }
+    .row.hint .k { color: var(--ink-3); }
     .hotwords-input {
       width: 150px;
       font-size: 12px;
-      color: #3F3F46;
-      background: rgba(255, 255, 255, 0.55);
-      border: 1px solid rgba(140, 140, 140, 0.3);
-      border-radius: 7px;
+      color: var(--ink);
+      background: var(--bg-soft);
+      border: 1px solid var(--line);
+      border-radius: 8px;
       padding: 3px 8px;
       outline: none;
     }
-    .hotwords-input:focus { border-color: #7C93B8; background: rgba(255, 255, 255, 0.8); }
-    .hotwords-input::placeholder { color: #B0B0B0; }
+    .hotwords-input:focus { border-color: var(--accent); background: var(--bg); }
+    .hotwords-input::placeholder { color: var(--ink-3); }
     .pill {
-      font-size: 11px;
+      font-size: 12px;
       padding: 2px 9px;
-      border-radius: 999px;
+      border-radius: var(--r-pill);
     }
     .pill.ok { background: #ECFDF3; color: #067647; border: 1px solid #A6F4C5; }
     .pill.no { background: #FEF3F2; color: #B42318; border: 1px solid #FECDCA; }
     .kbd {
       font-family: Consolas, monospace;
-      font-size: 11px;
-      background: #F4F4F5;
-      border: 1px solid #E4E4E7;
+      font-size: 12px;
+      background: var(--bg-soft);
+      border: 1px solid var(--line);
       border-bottom-width: 2px;
-      border-radius: 5px;
+      border-radius: 6px;
       padding: 1px 6px;
-      color: #3F3F46;
+      color: var(--ink-2);
     }
     .settings .actions { display: flex; gap: 8px; margin-top: 2px; }
 
@@ -304,40 +307,42 @@
       align-items: center;
       justify-content: center;
       border-radius: 50%;
-      border: 1.5px solid #E8E8E8;
-      background: #FAFAFA;
+      border: 1px solid var(--line);
+      background: var(--bg);
       cursor: pointer;
-      transition: all 0.15s ease;
+      transition: background-color var(--dur-fast) var(--ease), border-color var(--dur-fast) var(--ease), color var(--dur-fast) var(--ease);
     }
     .mic-btn svg {
       width: 16px; height: 16px;
-      stroke: #8C8C8C; fill: none;
+      stroke: var(--ink-2); fill: none;
       stroke-width: 2; stroke-linecap: round; stroke-linejoin: round;
     }
-    .mic-btn:hover { border-color: #7C93B8; background: rgba(124, 147, 184, 0.12); }
-    .mic-btn:hover svg { stroke: #5A6982; }
+    .mic-btn:hover { border-color: var(--accent); background: var(--accent-soft); }
+    .mic-btn:hover svg { stroke: var(--accent); }
     .mic-btn.rec {
-      border-color: #7C93B8;
-      background: #7C93B8;
+      border-color: var(--accent);
+      background: var(--accent);
       animation: micPulse 1.2s ease-in-out infinite;
     }
     .mic-btn.rec svg { stroke: #fff; }
     @keyframes micPulse {
-      0%, 100% { box-shadow: 0 0 0 0 rgba(124,147,184,0.35); }
-      50% { box-shadow: 0 0 0 7px rgba(124,147,184,0); }
+      0%, 100% { box-shadow: 0 0 0 0 rgba(59,111,245,0.32); }
+      50% { box-shadow: 0 0 0 7px rgba(59,111,245,0); }
     }
     /* 录音时输入框提示 */
-    #q.listening { border-color: #F97316 !important; background: #FFF7ED; }
+    #q.listening { border-color: var(--accent) !important; background: var(--accent-soft); }
 
     /* ---------- 语音开关（iOS 风格） ---------- */
-    .switch { position: relative; width: 34px; height: 20px; display: inline-block; }
+    /* label 版（input checkbox 驱动）与按钮版（data-on 驱动，SKILL 区）共用滑块外观 */
+    .switch { position: relative; width: 34px; height: 20px; display: inline-block; border: none; padding: 0; background: none; font: inherit; cursor: pointer; }
     .switch input { opacity: 0; width: 0; height: 0; }
     .switch .slider {
       position: absolute; inset: 0;
-      background: #D4D4D8;
+      background: #D8D8DE;
       border-radius: 999px;
       transition: background 0.2s ease;
       cursor: pointer;
+      pointer-events: none; /* 开关胶囊不单独吃事件：容器 click 统一处理 */
     }
     .switch .slider::before {
       content: '';
@@ -347,26 +352,24 @@
       background: #fff;
       border-radius: 50%;
       transition: transform 0.2s ease;
-      box-shadow: 0 1px 3px rgba(0,0,0,0.25);
+      box-shadow: 0 1px 3px rgba(0,0,0,0.18);
     }
-    .switch input:checked + .slider { background: #7C93B8; }
-    .switch input:checked + .slider::before { transform: translateX(14px); }
+    .switch input:checked + .slider,
+    .switch[data-on="1"] > .slider { background: var(--accent); }
+    .switch input:checked + .slider::before,
+    .switch[data-on="1"] > .slider::before { transform: translateX(14px); }
 
-    /* ---------- 文字优化卡片：玻璃材质（与面板同源）；橙 = 唯一的「改写动作色」，只留在替换钮 ---------- */
+    /* ---------- 文字优化卡片：白底扁平；橙 = 唯一的「改写动作色」，只留在替换钮 ---------- */
     #textcard {
       position: absolute;
       bottom: 130px;
       left: 50%;
       transform: translateX(-50%) translateY(14px);
       width: 480px;
-      background: rgba(255, 255, 255, 0.86);
-      backdrop-filter: blur(18px) saturate(1.2);
-      -webkit-backdrop-filter: blur(18px) saturate(1.2);
-      border: 1px solid rgba(255, 255, 255, 0.9);
-      border-radius: 16px;
-      box-shadow:
-        0 0 24px rgba(160, 190, 235, 0.35),
-        0 6px 20px rgba(40, 60, 100, 0.14);
+      background: var(--bg);
+      border: 1px solid var(--line);
+      border-radius: var(--r-lg);
+      box-shadow: var(--shadow);
       padding: 14px 16px;
       display: none;
       opacity: 0;
@@ -378,7 +381,8 @@
     #textcard.show { display: flex; opacity: 1; transform: translateX(-50%) translateY(0); }
     #textcard .tc-title {
       font-size: 12px;
-      color: #8C8C8C;
+      color: var(--ink-3);
+      line-height: var(--lh-body);
       display: flex;
       align-items: center;
       gap: 6px;
@@ -387,53 +391,53 @@
       content: '';
       width: 6px; height: 6px;
       border-radius: 50%;
-      background: #7C93B8;
+      background: var(--accent);
     }
     #textcard .tc-block {
-      font-size: 13px;
-      line-height: 1.55;
+      font-size: 14px;
+      line-height: var(--lh-body);
       padding: 8px 10px;
-      border-radius: 8px;
+      border-radius: var(--r-sm);
       max-height: 84px;
       overflow-y: auto;
       word-break: break-word;
     }
-    #textcard .tc-orig { background: rgba(244, 244, 245, 0.7); color: #8C8C8C; }
-    #textcard .tc-new { background: rgba(124, 147, 184, 0.1); color: #1A1A1A; border: 1px solid rgba(124, 147, 184, 0.28); }
+    #textcard .tc-orig { background: var(--bg-soft); color: var(--ink-3); }
+    #textcard .tc-new { background: var(--accent-soft); color: var(--ink); border: 1px solid rgba(59, 111, 245, 0.22); }
     #textcard .tc-actions { display: flex; gap: 8px; justify-content: flex-end; }
     #textcard .tc-btn {
-      border: 1px solid #E4E4E7;
-      background: rgba(250, 250, 250, 0.9);
-      border-radius: 9px;
+      border: 1px solid var(--line);
+      background: var(--bg);
+      border-radius: var(--r-sm);
       padding: 6px 16px;
-      font-size: 12.5px;
-      color: #444;
+      font-size: 12px;
+      color: var(--ink-2);
       cursor: pointer;
       font-family: inherit;
-      transition: all 0.15s ease;
+      transition: background-color var(--dur-fast) var(--ease), border-color var(--dur-fast) var(--ease), color var(--dur-fast) var(--ease);
     }
-    #textcard .tc-btn:hover { border-color: #7C93B8; color: #5A6982; background: rgba(124, 147, 184, 0.12); }
+    #textcard .tc-btn:hover { border-color: var(--accent); color: var(--accent); background: var(--accent-soft); }
     /* 替换 = 改写用户内容的确认动作：全 UI 唯一保留橙色之处（点它 = 你的文本会变） */
-    #textcard .tc-btn.primary { border-color: #F97316; color: #fff; background: #F97316; }
-    #textcard .tc-btn.primary:hover { background: #EA580C; }
+    #textcard .tc-btn.primary { border-color: var(--ink); color: #fff; background: var(--ink); }
+    #textcard .tc-btn.primary:hover { background: #000; }
     .btn {
       flex: 1;
-      border: 1px solid #E4E4E7;
-      background: rgba(250, 250, 250, 0.9);
-      border-radius: 10px;
+      border: 1px solid var(--line);
+      background: var(--bg);
+      border-radius: var(--r-sm);
       padding: 7px 0;
-      font-size: 12.5px;
-      color: #444;
+      font-size: 14px;
+      color: var(--ink-2);
       cursor: pointer;
-      transition: all 0.15s ease;
+      transition: background-color var(--dur-fast) var(--ease), border-color var(--dur-fast) var(--ease), color var(--dur-fast) var(--ease);
       font-family: inherit;
     }
-    .btn:hover { border-color: #7C93B8; color: #5A6982; background: rgba(124, 147, 184, 0.12); }
-    .btn.primary { border-color: #7C93B8; color: #5A6982; background: rgba(124, 147, 184, 0.14); }
-    .btn.primary:hover { background: #7C93B8; color: #fff; }
+    .btn:hover { border-color: var(--accent); color: var(--accent); background: var(--accent-soft); }
+    .btn.primary { border-color: var(--accent); color: #fff; background: var(--accent); }
+    .btn.primary:hover { background: var(--accent-hover); }
     .settings footer {
-      font-size: 10.5px;
-      color: #B0B0B0;
+      font-size: 12px;
+      color: var(--ink-3);
       text-align: center;
       margin-top: 2px;
     }
@@ -447,57 +451,114 @@
       border: none;
       border-radius: 8px;
       background: transparent;
-      color: #A1A1AA;
+      color: var(--ink-3);
       font-size: 16px;
       line-height: 1;
       cursor: pointer;
       display: flex;
       align-items: center;
       justify-content: center;
-      transition: all 0.15s ease;
+      transition: background-color var(--dur-fast) var(--ease), border-color var(--dur-fast) var(--ease), color var(--dur-fast) var(--ease);
       font-family: inherit;
     }
-    .panel-close:hover { background: #F4F4F5; color: #1A1A1A; }
+    .panel-close:hover { background: var(--bg-hover); color: var(--ink); }
+    .panel-close svg {
+      width: 16px;
+      height: 16px;
+      stroke: currentColor;
+      fill: none;
+      stroke-width: 1.8;
+      stroke-linecap: round;
+      stroke-linejoin: round;
+    }
+
+    /* ---------- MCP 能力开关 ---------- */
+    .icon-btn {
+      width: 26px; height: 26px; flex: none;
+      border: none; border-radius: var(--r-sm);
+      background: transparent; color: var(--ink-3);
+      cursor: pointer; display: flex; align-items: center; justify-content: center;
+      padding: 0; font-family: inherit;
+      transition: background-color var(--dur-fast) var(--ease), color var(--dur-fast) var(--ease);
+    }
+    .icon-btn:hover { background: var(--bg-hover); color: var(--ink); }
+    .icon-btn svg { width: 15px; height: 15px; stroke: currentColor; fill: none; stroke-width: 1.8; stroke-linecap: round; stroke-linejoin: round; }
+
+    .mcp-head { display: flex; align-items: center; justify-content: space-between; margin-top: 4px; padding-top: 12px; border-top: 1px solid var(--line); }
+    .mcp-head-left { display: flex; align-items: center; gap: 8px; }
+    .mcp-icon { font-size: 10px; font-weight: 600; letter-spacing: .06em; color: var(--accent); background: var(--accent-soft); padding: 2px 6px; border-radius: 6px; }
+    .mcp-head-title { font-size: 14px; font-weight: 600; color: var(--ink); }
+    .mcp-summary { font-size: 12px; color: var(--ink-3); }
+    .mcp-list { display: flex; flex-direction: column; gap: 6px; }
+    .mcp-row { display: flex; align-items: center; gap: 8px; padding: 8px 10px; border: 1px solid var(--line); border-radius: var(--r-md); background: var(--surface); }
+    .mcp-row.off { opacity: .55; }
+    .mcp-row .mcp-name { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 2px; }
+    .mcp-row .mcp-row-title { font-size: 13px; font-weight: 600; color: var(--ink); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+    .mcp-row .mcp-meta { font-size: 11px; color: var(--ink-3); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+    .mcp-badge { font-size: 10px; padding: 1px 6px; border-radius: var(--r-pill); background: var(--sunken); color: var(--ink-2); }
+    .mcp-row-actions { display: flex; gap: 2px; }
+    .mcp-empty { padding: 10px 12px; border: 1px dashed var(--line-strong); border-radius: var(--r-md); font-size: 12px; color: var(--ink-3); text-align: center; }
+    .mcp-bar { display: flex; gap: 6px; }
+    .mcp-btn { border: none; border-radius: var(--r-sm); background: var(--accent); color: #fff; font-size: 12px; font-weight: 600; padding: 7px 10px; cursor: pointer; font-family: inherit; transition: background-color var(--dur-fast) var(--ease); }
+    .mcp-btn:hover { background: var(--accent-pressed); }
+    .mcp-btn.ghost { background: var(--sunken); color: var(--ink-2); }
+    .mcp-btn.ghost:hover { background: var(--bg-hover); color: var(--ink); }
+    .mcp-btn.danger { color: var(--danger); }
+    .mcp-tpls { display: flex; flex-wrap: wrap; gap: 5px; }
+    .mcp-tpl { border: 1px solid var(--line); background: var(--surface); color: var(--ink-2); border-radius: var(--r-pill); font-size: 11px; padding: 4px 9px; cursor: pointer; font-family: inherit; transition: background-color var(--dur-fast) var(--ease), border-color var(--dur-fast) var(--ease); }
+    .mcp-tpl:hover { background: var(--sunken); border-color: var(--line-strong); color: var(--ink); }
+    .mcp-note { font-size: 11px; color: var(--ink-3); line-height: 1.5; }
+    .mcp-note code { font-family: Consolas, monospace; background: var(--sunken); padding: 1px 4px; border-radius: 4px; }
+    /* SKILL 区块：badge 换绿色系区分；列表不做内部滚动（跟随面板滚动，避免嵌套滚动打架） */
+    .mcp-icon.skill { color: #067647; background: #ECFDF3; }
+    .mcp-editor { position: absolute; inset: 0; z-index: 30; background: rgba(250, 250, 248, 0.95); display: flex; align-items: center; justify-content: center; padding: 14px; }
+    .mcp-editor[hidden] { display: none !important; }
+    .mcp-editor-card { width: 100%; max-height: 100%; overflow-y: auto; background: var(--surface); border: 1px solid var(--line); border-radius: var(--r-lg); box-shadow: var(--shadow-card); padding: 14px; }
+    .mcp-editor-head { display: flex; align-items: center; justify-content: space-between; font-size: 14px; font-weight: 600; color: var(--ink); }
+    .mcp-form { display: flex; flex-direction: column; gap: 8px; margin-top: 10px; }
+    .mcp-form label { display: flex; flex-direction: column; gap: 4px; font-size: 12px; color: var(--ink-3); }
+    .mcp-form input, .mcp-form select, .mcp-form textarea { width: 100%; box-sizing: border-box; border: 1px solid var(--line); border-radius: var(--r-sm); padding: 6px 8px; font-size: 13px; color: var(--ink); background: var(--surface); outline: none; font-family: inherit; }
+    .mcp-form input:focus, .mcp-form select:focus, .mcp-form textarea:focus { border-color: var(--accent); box-shadow: var(--focus-ring); }
+    .mcp-form textarea { min-height: 48px; resize: vertical; }
+    .mcp-form .mcp-check { flex-direction: row; align-items: center; gap: 6px; font-size: 12px; color: var(--ink-2); }
+    .mcp-form .mcp-check input { width: auto; }
+    .mcp-editor-actions { display: flex; align-items: center; gap: 8px; margin-top: 12px; }
+    .mcp-flex { flex: 1; }
   </style>
 </head>
 <body>
   <div id="stage">
     <!-- 搜索面板（morph 从底部中央小圆点长出） -->
     <div id="searchPanel" class="panel">
-      <div class="lg-bg" id="lgBgSearch"></div>
-      <div class="lg-tint"></div>
-      <div class="chroma chroma-r"></div>
-      <div class="chroma chroma-b"></div>
-      <div class="spot-light"></div>
       <div class="panel-inner">
         <div class="reply" id="reply"></div>
+        <div id="attachRow" class="attach-row" aria-hidden="true"></div>
         <div class="askrow hit">
-          <div class="mark">
-            <svg viewBox="0 0 24 24"><circle cx="11" cy="11" r="7"/><line x1="21" y1="21" x2="16.5" y2="16.5"/></svg>
-          </div>
+          <button id="addBtn" class="mark hit" title="添加图片（也可直接在屏幕上画圈）">
+            <svg viewBox="0 0 24 24"><line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/></svg>
+          </button>
           <input id="q" placeholder="问一句，比如「微信设置在哪」" autocomplete="off" spellcheck="false" />
+          <div class="reset-btn hit" id="reset" title="重置对话（Ctrl+R）">
+            <svg viewBox="0 0 24 24"><path d="M4 10a8 8 0 1 1 2.3 5.6"/><path d="M4 4v6h6"/></svg>
+          </div>
           <div class="mic-btn hit" id="micInline" title="按住说话"><svg viewBox="0 0 24 24"><rect x="9" y="2.5" width="6" height="11" rx="3"/><path d="M5.5 11a6.5 6.5 0 0 0 13 0"/><line x1="12" y1="17.5" x2="12" y2="21"/></svg></div>
-          <button class="send-btn hit" id="btnSend" title="发送（Enter）">→</button>
-          <div class="reset-btn" id="reset" title="重置对话（Ctrl+R）">↻</div>
+          <button class="send-btn hit" id="btnSend" title="发送（Enter）"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M2.7 20.7 21.6 12 2.7 3.3l.1 6.9 13.5 1.8-13.5 1.8-.1 6.9Z"/></svg></button>
         </div>
         <div id="quickRow">
-          <button class="quick-btn hit" data-q="这是什么">↷ 这是什么？</button>
-          <button class="quick-btn hit" data-q="怎么操作这个">↷ 怎么操作这个？</button>
-          <button class="quick-btn hit" data-q="打开设置">↷ 打开设置</button>
+          <button class="quick-btn hit" data-q="这是什么">这是什么？</button>
+          <button class="quick-btn hit" data-q="怎么操作这个">怎么操作这个？</button>
+          <button class="quick-btn hit" data-q="打开设置">打开设置</button>
         </div>
       </div>
     </div>
 
     <!-- 设置面板（morph 长出） -->
     <div id="settingsPanel" class="panel">
-      <div class="lg-bg" id="lgBgSettings"></div>
-      <div class="lg-tint"></div>
-      <div class="chroma chroma-r"></div>
-      <div class="chroma chroma-b"></div>
-      <div class="spot-light"></div>
       <div class="panel-inner">
         <div class="settings hit">
-          <button class="panel-close hit" id="btnCloseSettings" title="关闭设置">×</button>
+          <button class="panel-close hit" id="btnCloseSettings" title="关闭设置">
+            <svg viewBox="0 0 24 24"><line x1="6" y1="6" x2="18" y2="18"/><line x1="18" y1="6" x2="6" y2="18"/></svg>
+          </button>
           <h3>灵标设置 <span class="tag">CursorMind</span></h3>
           <div class="row"><span class="k">大脑 · 意图理解</span><span class="v" id="metaBrain"><span class="pill no">未配置</span></span></div>
           <div class="row"><span class="k">眼睛 · 视觉定位</span><span class="v" id="metaEye"><span class="pill no">未配置</span></span></div>
@@ -512,15 +573,80 @@
           <div class="row"><span class="k">粘贴 / 撤销</span><span class="v"><span class="kbd">Ctrl+Alt+V</span><span class="kbd">Ctrl+Alt+Z</span></span></div>
           <div class="row"><span class="k">语音可说</span><span class="v"><span class="kbd">复制/删除/全选/撤销</span><span class="kbd">粘贴到这</span></span></div>
           <div class="row"><span class="k">退场 / 重置对话</span><span class="v"><span class="kbd">Esc</span><span class="kbd">Ctrl+R</span></span></div>
-          <div class="row mcp-title"><span class="k">MCP · 飞书</span><span class="v"><label class="switch hit"><input type="checkbox" id="chkMcp" /><span class="slider"></span></label></span></div>
-          <div class="row hint"><span class="k">（给灵标接飞书：云文档搜索/创建/更新等；需飞书开放平台自建应用）</span></div>
-          <div class="row"><span class="k">飞书 Token</span><span class="v"><input type="password" id="inMcpToken" class="hotwords-input hit" placeholder="t- 或 u- 开头" autocomplete="off" /></span></div>
-          <div class="row hint"><span class="k">（在飞书开放平台创建自建应用、申请权限后取得 TAT/UAT）</span></div>
+          <div class="mcp-head">
+            <div class="mcp-head-left"><span class="mcp-icon">MCP</span><span class="mcp-head-title">能力开关</span></div>
+            <label class="switch hit"><input type="checkbox" id="chkMcpMaster" /><span class="slider"></span></label>
+          </div>
+          <div class="mcp-summary" id="mcpSummary">已启用 0 / 0</div>
+          <div class="mcp-list" id="mcpList"></div>
+          <div class="mcp-bar">
+            <button class="mcp-btn hit" id="btnMcpAdd">+ 添加 MCP</button>
+            <button class="mcp-btn ghost hit" id="btnMcpInstall">复制配置路径</button>
+          </div>
+          <div class="mcp-tpls" id="mcpTpls">
+            <button class="mcp-tpl hit" data-tpl="feishu">飞书</button>
+            <button class="mcp-tpl hit" data-tpl="blender">Blender</button>
+            <button class="mcp-tpl hit" data-tpl="playwright">浏览器</button>
+            <button class="mcp-tpl hit" data-tpl="filesystem">文件系统</button>
+            <button class="mcp-tpl hit" data-tpl="github">GitHub</button>
+            <button class="mcp-tpl hit" data-tpl="notion">Notion</button>
+            <button class="mcp-tpl hit" data-tpl="figma">Figma</button>
+          </div>
+          <div class="mcp-note">MCP 工具由 DSH 后台任务调用；stdio 服务首次运行由 <code>npx</code> / <code>uvx</code> 自动拉取，需要本机已装 Node。</div>
+          <div class="mcp-note">Blender：先跑 <code>uvx blender-mcp install-addon</code>，在 Blender 偏好设置里启用 <b>Blender MCP</b>，侧栏点 <b>Start MCP Server</b>（默认 9876），再启用上面的 Blender 并保存。</div>
+          <div class="mcp-head">
+            <div class="mcp-head-left"><span class="mcp-icon skill">SKILL</span><span class="mcp-head-title">技能开关</span></div>
+            <label class="switch hit"><input type="checkbox" id="chkSkillMaster" checked /><span class="slider"></span></label>
+          </div>
+          <div class="mcp-summary" id="skillSummary">已启用 0 / 0</div>
+          <div class="mcp-list" id="skillList"></div>
+          <div class="mcp-bar">
+            <button class="mcp-btn ghost hit" id="btnSkillRescan">重新扫描</button>
+            <button class="mcp-btn ghost hit" id="btnSkillOpenDir">打开技能目录</button>
+          </div>
+          <div class="mcp-note">技能按关键词注入：任务文本命中 <code>keywords</code> 才注入正文；关闭 = 不再注入，下一次任务即生效。技能本体在项目 <code>skills/</code> 目录，改完点「重新扫描」。</div>
           <div class="actions">
             <button class="btn primary hit" id="btnResetConv">重置对话</button>
             <button class="btn hit" id="btnTestFly">精灵自检</button>
           </div>
           <footer>v0.1.0 · 纯视觉双模型</footer>
+        </div>
+        <div id="mcpEditor" class="mcp-editor" hidden>
+          <div class="mcp-editor-card hit">
+            <div class="mcp-editor-head">
+              <span id="mcpEditorTitle">添加 MCP</span>
+              <button class="icon-btn hit" id="mcpEditorClose" title="关闭">
+                <svg viewBox="0 0 24 24"><line x1="6" y1="6" x2="18" y2="18"/><line x1="18" y1="6" x2="6" y2="18"/></svg>
+              </button>
+            </div>
+            <div class="mcp-form">
+              <label>名称<input id="mcpName" type="text" placeholder="例如 Blender" autocomplete="off" /></label>
+              <label>命名空间<input id="mcpServerName" type="text" placeholder="blender（工具名 mcp__blender__*）" autocomplete="off" /></label>
+              <label>传输
+                <select id="mcpTransport">
+                  <option value="streamable-http">HTTP（远程服务）</option>
+                  <option value="stdio">stdio（本地命令）</option>
+                </select>
+              </label>
+              <div id="mcpStdioFields">
+                <label>命令<input id="mcpCommand" type="text" placeholder="npx / uvx / python" autocomplete="off" /></label>
+                <label>参数（逗号分隔）<input id="mcpArgs" type="text" placeholder="-y, @modelcontextprotocol/server-github" autocomplete="off" /></label>
+                <label>环境变量（每行 KEY=VALUE）<textarea id="mcpEnv" placeholder="GITHUB_TOKEN=xxx"></textarea></label>
+              </div>
+              <div id="mcpHttpFields">
+                <label>URL<input id="mcpUrl" type="text" placeholder="https://mcp.feishu.cn/mcp" autocomplete="off" /></label>
+                <label>Token（可选）<input id="mcpToken" type="password" placeholder="飞书 t-/u-，其它走 Bearer" autocomplete="off" /></label>
+              </div>
+              <label>工具白名单（可选，逗号分隔）<input id="mcpTools" type="text" placeholder="fetch-doc,search-doc" autocomplete="off" /></label>
+              <label class="mcp-check"><input type="checkbox" id="mcpServerEnabled" checked /> 启用这个 MCP</label>
+            </div>
+            <div class="mcp-editor-actions">
+              <button class="mcp-btn danger ghost hit" id="mcpDelete" hidden>删除</button>
+              <span class="mcp-flex"></span>
+              <button class="mcp-btn ghost hit" id="mcpCancel">取消</button>
+              <button class="mcp-btn primary hit" id="mcpSave">保存</button>
+            </div>
+          </div>
         </div>
       </div>
     </div>

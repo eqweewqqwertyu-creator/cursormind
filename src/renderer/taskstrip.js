@@ -101,7 +101,9 @@
       html += '<div class="tcard st-' + esc(t.status) + '">'
         + '<div class="head"><span class="sdot ' + esc(t.status) + '"></span>'
         + '<span class="tt" title="' + esc(t.title) + '">' + esc(t.title) + '</span>'
-        + '<button class="del" data-act="remove" data-id="' + esc(t.id) + '" title="移除">×</button></div>'
+        + '<button class="del" data-act="remove" data-id="' + esc(t.id) + '" title="移除">'
+        + '<svg viewBox="0 0 16 16"><line x1="4" y1="4" x2="12" y2="12"/><line x1="12" y1="4" x2="4" y2="12"/></svg>'
+        + '</button></div>'
         + '<div class="meta">' + metaParts.filter(Boolean).map(esc).join(' · ') + '</div>'
         + (acts ? '<div class="acts">' + acts + '</div>' : '')
         + '</div>';

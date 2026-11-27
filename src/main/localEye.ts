@@ -11,7 +11,7 @@ import type { ScreenShot } from './screenshot';
  *  - 截图复用 electron desktopCapturer（不再折腾 DXGI）；
  *  - 检测器 = OmniParser V2 的 YOLO（MIT，本地 CPU 推理，200-500ms）；
  *  - 标签 = Windows.Media.Ocr（免装重型 OCR 依赖，中文可用）；
- *  - 用途：VlmLocator 前置快检——命中直接返回，未命中回落 Qwen3-VL。
+ *  - 用途：VlmLocator 前置快检——命中直接返回，未命中回落 Qwen3.8-Max。
  *
  * 启用：环境变量 CURSORMIND_LOCAL_EYE=1（默认关闭，失败自动回落，不影响主链路）。
  * 目录：CURSORMIND_LOCAL_EYE_DIR > <项目根>/tools/local-eye > <项目根>/.temp/omniparser

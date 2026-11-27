@@ -16,6 +16,7 @@
 import { BrowserWindow, ipcMain, screen } from 'electron';
 import * as path from 'path';
 import type { BgTaskView } from './dshRunner';
+import { hardenFramelessWindow } from './frameless-harden';
 
 // ---------- 尺寸 ----------
 const COMPACT_W = 250;
@@ -74,6 +75,9 @@ export function createTaskStrip(): void {
   });
   win.setAlwaysOnTop(true, 'screen-saver');
   // 注意：透明窗口不能用 setContentProtection/WDA —— DWM 会丢弃合成导致不显示
+  // 标题栏残留治理：加固样式，并在每次显示时再刷一遍
+  hardenFramelessWindow(win);
+  win.on('show', () => hardenFramelessWindow(win));
   win.loadFile(path.join(__dirname, '..', '..', 'src', 'renderer', 'taskstrip.html'));
   win.on('closed', () => { win = null; });
   initTaskstripIpc();

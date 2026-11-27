@@ -38,6 +38,19 @@ export interface Feature {
   locate?: LocateSpec;
 }
 
+// 图片附件（主进程持有全尺寸图，渲染层只拿缩略图）
+export type AttachmentSource = 'lasso' | 'file';
+export type AttachmentStatus = 'pending' | 'ready';
+
+export interface AttachmentView {
+  id: string;
+  thumbDataUrl: string; // pending 时为空串
+  width: number;
+  height: number;
+  source: AttachmentSource;
+  status: AttachmentStatus;
+}
+
 // 精灵指令（主进程 → 覆盖层渲染进程）
 export type SpriteCommand =
   | { type: 'flyIn'; fromEdge?: 'left' | 'right' | 'top' | 'bottom' }
@@ -49,8 +62,6 @@ export type SpriteCommand =
   | { type: 'clear' }
   | { type: 'flyOut' }
   | { type: 'idle' }
-  // 液态玻璃环境帧：低分辨率屏幕快照，渲染层用于折射采样（球迁 DOM 后已弃用，保留兼容）
-  | { type: 'envFrame'; dataUrl: string; w: number; h: number }
   // 语音胶囊态切换（~ 键短按；长按为打字，走 invokeTyping）
   | { type: 'toggleVoice' }
   // 中止语音胶囊（不提交）：进入打字/面板前撤下录音态，防语音与打字模式同屏
@@ -63,19 +74,21 @@ export type SpriteCommand =
   | { type: 'setOrbVisible'; visible: boolean }
   // 语音识别结果（百炼 qwen3-asr-flash，主进程回推）
   | { type: 'asrResult'; text: string }
-  // 鼠标画圈：圈选激活（橙色笔迹 + 圈住区域；60s 有效，问答/超时/Esc 清除）
-  | { type: 'lasso'; rect: Rect; points: Array<{ x: number; y: number }>; bubble?: string }
-  // 圈选清除
-  | { type: 'lassoClear' }
-  // ---- 圈选 2.0（复刻 heyClicky：dwell 收笔 + 模型看图判定） ----
-  // 采集器发点（pointerRide → renderer，仅语音态激活期间）
+  // ---- 圈选（语音/打字态绕圈手势；无视觉反馈，蓝色拖尾由渲染层本地绘制） ----
+  // 采集器发点（pointerRide → renderer，仅语音/打字态激活期间；渲染层据此显示蓝色拖尾）
   | { type: 'pointerRidePoint'; point: { x: number; y: number; t: number } }
-  // 采集器停止：终段清理墨迹
+  // 采集器停止：结束会话 + 结算未收笔的圈
   | { type: 'pointerRideStop' }
-  // 收笔失败：非闭合墨迹渐隐丢弃（renderer dwell 判定后上报）
-  | { type: 'strokeFade' }
-  // 收笔成功：renderer dwell + 闭合粗检通过 → 主进程暂存轨迹（提问时才合成截图）
-  | { type: 'strokeFinish'; points: Array<{ x: number; y: number }> };
+  // 收笔成功：renderer 手势识别 + 闭合粗检通过 → 主进程暂存轨迹（提问时裁图问答）
+  | { type: 'strokeFinish'; points: Array<{ x: number; y: number }> }
+  // 图片附件快照（打字卡 + 语音浮条共用；只含缩略图）
+  | { type: 'attachments'; items: AttachmentView[] }
+  // 实时截图兜底：临时隐藏覆盖层视觉，渲染层完成合成后回 ack
+  | { type: 'captureMode'; on: boolean }
+  // 预热帧采集：只隐藏 ball 态星芒，避免小星芒被截进圈选图（不影响胶囊/面板）
+  | { type: 'warmCapture'; on: boolean }
+  // 光标 UI 配置：enabled=替换系统光标；glowOnly=保留系统光标，只叠加音量辉光
+  | { type: 'cursorConfig'; enabled: boolean; glowOnly: boolean };
 
 // 用户动作（适配器 → 主进程）
 export interface UserAction {

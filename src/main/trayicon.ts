@@ -1,8 +1,8 @@
 /**
  * 托盘图标：纯代码绘制 + 零依赖 PNG 编码（无外部图片资源）。
- * 视觉语言与界面一致——纯白液态玻璃球 + 橙色强调：
- *   idle：白玻璃球 + 橙色瞳点（"灵"的点睛）
- *   busy：球外圈橙色进度弧，4 帧旋转（暗示正在跑）
+ * 视觉语言与界面一致——蓝色四角星芒 + 扁平：
+ *   idle：蓝色星芒（白色细边保证深色任务栏可见）
+ *   busy：小星芒 + 蓝色进度弧，4 帧旋转（暗示正在跑）
  * 在 128px 高清画布上绘制，再盒滤波降采样到目标尺寸（抗锯齿）。
  */
 import * as zlib from 'zlib';
@@ -60,7 +60,8 @@ export function encodePng(width: number, height: number, rgba: Buffer): Buffer {
 
 interface P { x: number; y: number }
 
-const ORANGE = { r: 255, g: 138, b: 60 }; // #FF8A3C 强调橙
+const BLUE = { r: 59, g: 111, b: 245 }; // #3B6FF5 与 UI accent 一致
+const WHITE = { r: 255, g: 255, b: 255 };
 
 /** source-over 混合一个像素（浮点画布，非预乘） */
 function blend(buf: Float32Array, x: number, y: number, r: number, g: number, b: number, a: number): void {
@@ -84,40 +85,89 @@ function blendDot(buf: Float32Array, cx: number, cy: number, rad: number, c: { r
   }
 }
 
-/** 在高清画布上画一帧 */
+/** 与 index.html/board.html 同源的 Gemini 四角星路径（M + 16 段三次贝塞尔，52×52 视图） */
+const STAR_CENTER = 25.6028;
+const STAR_START: P = { x: 23.554, y: 41.2204 };
+const STAR_SEGS: number[][] = [
+  [24.92, 44.3354, 25.603, 47.6638, 25.603, 51.2055],
+  [25.603, 47.6638, 26.264, 44.3354, 27.587, 41.2204],
+  [28.952, 38.1054, 30.787, 35.3958, 33.091, 33.0916],
+  [35.396, 30.7873, 38.105, 28.9738, 41.22, 27.651],
+  [44.335, 26.2855, 47.664, 25.6028, 51.205, 25.6028],
+  [47.664, 25.6028, 44.335, 24.9414, 41.22, 23.6185],
+  [38.105, 22.2531, 35.396, 20.4182, 33.091, 18.114],
+  [30.787, 15.8097, 28.952, 13.1001, 27.587, 9.98507],
+  [26.264, 6.87007, 25.603, 3.54171, 25.603, 0],
+  [25.603, 3.54171, 24.92, 6.87007, 23.554, 9.98507],
+  [22.232, 13.1001, 20.418, 15.8097, 18.114, 18.114],
+  [15.81, 20.4182, 13.1, 22.2531, 9.985, 23.6185],
+  [6.87, 24.9414, 3.542, 25.6028, 0, 25.6028],
+  [3.542, 25.6028, 6.87, 26.2855, 9.985, 27.651],
+  [13.1, 28.9738, 15.81, 30.7873, 18.114, 33.0916],
+  [20.418, 35.3958, 22.232, 38.1054, 23.554, 41.2204],
+];
+
+/** 把 16 段贝塞尔采样成闭合多边形（每条 12 步，128px 下足够平滑） */
+const STAR_POLY: P[] = (() => {
+  const pts: P[] = [{ ...STAR_START }];
+  let cur = { ...STAR_START };
+  for (const s of STAR_SEGS) {
+    const [c1x, c1y, c2x, c2y, x, y] = s;
+    for (let i = 1; i <= 12; i++) {
+      const t = i / 12, mt = 1 - t;
+      pts.push({
+        x: mt * mt * mt * cur.x + 3 * mt * mt * t * c1x + 3 * mt * t * t * c2x + t * t * t * x,
+        y: mt * mt * mt * cur.y + 3 * mt * mt * t * c1y + 3 * mt * t * t * c2y + t * t * t * y,
+      });
+    }
+    cur = { x, y };
+  }
+  return pts;
+})();
+
+/** 扫描线填充简单多边形（星形无自交，成对填 span） */
+function fillPolygon(buf: Float32Array, poly: P[], col: { r: number; g: number; b: number }, alpha: number): void {
+  const n = poly.length;
+  for (let y = 0; y < HI; y++) {
+    const yc = y + 0.5;
+    const xs: number[] = [];
+    for (let i = 0; i < n; i++) {
+      const a = poly[i], b = poly[(i + 1) % n];
+      if ((a.y <= yc && b.y > yc) || (b.y <= yc && a.y > yc)) {
+        xs.push(a.x + ((yc - a.y) * (b.x - a.x)) / (b.y - a.y));
+      }
+    }
+    if (!xs.length) continue;
+    xs.sort((u, v) => u - v);
+    for (let k = 0; k + 1 < xs.length; k += 2) {
+      const x0 = Math.max(0, Math.ceil(xs[k] - 0.5));
+      const x1 = Math.min(HI - 1, Math.floor(xs[k + 1] - 0.5));
+      for (let x = x0; x <= x1; x++) blend(buf, x, y, col.r, col.g, col.b, alpha);
+    }
+  }
+}
+
+/** 画一颗四角星：half 为星芒半宽（像素），按 52×52 路径等比映射 */
+function drawStar(buf: Float32Array, cx: number, cy: number, half: number, col: { r: number; g: number; b: number }, alpha = 1): void {
+  const sc = half / STAR_CENTER;
+  const poly = STAR_POLY.map((p) => ({ x: cx + (p.x - STAR_CENTER) * sc, y: cy + (p.y - STAR_CENTER) * sc }));
+  fillPolygon(buf, poly, col, alpha);
+}
+
+/** 在高清画布上画一帧：蓝色星芒（idle） / 蓝星 + 蓝色进度弧（busy） */
 function drawHi(kind: 'idle' | number): Float32Array {
   const buf = new Float32Array(HI * HI * 4);
   const c = HI / 2;
-  const R = HI * 0.34; // 玻璃球半径
-
-  // 球体：边缘微蓝白 → 左上高光纯白，外圈一道半透明深色描边（浅色任务栏保底可见）
-  for (let y = 0; y < HI; y++) {
-    for (let x = 0; x < HI; x++) {
-      const d = Math.hypot(x + 0.5 - c, y + 0.5 - c);
-      if (d > R) continue;
-      const hl = Math.max(0, 1 - Math.hypot(x + 0.5 - (c - R * 0.35), y + 0.5 - (c - R * 0.42)) / (R * 1.25));
-      const lerp = (a: number, b: number): number => a + (b - a) * hl;
-      let r = lerp(212, 255);
-      let g = lerp(226, 255);
-      let b = lerp(243, 255);
-      if (d >= R - 1.8) {
-        // 描边：越靠外越实
-        const e = (d - (R - 1.8)) / 1.8; // 0..1
-        r = r + (98 - r) * e * 0.55;
-        g = g + (116 - g) * e * 0.55;
-        b = b + (146 - b) * e * 0.55;
-      }
-      blend(buf, x, y, r, g, b, 1);
-    }
-  }
 
   if (kind === 'idle') {
-    // 瞳点：中心偏右下的橙色小点
-    blendDot(buf, c + R * 0.16, c + R * 0.2, HI * 0.05, ORANGE, 0.95);
+    // 白色底星留一圈细边：深色任务栏有分隔，浅色任务栏白边不可见
+    drawStar(buf, c, c, HI * 0.46, WHITE, 0.95);
+    drawStar(buf, c, c, HI * 0.40, BLUE, 1);
   } else {
-    // 进度弧：120° 橙弧贴球外圈旋转（kind = 起始角度）
-    const rr = HI * 0.42;
-    const w2 = HI * 0.04;
+    drawStar(buf, c, c, HI * 0.28, BLUE, 1);
+    // 进度弧：120° 蓝弧绕星旋转（kind = 起始角度）
+    const rr = HI * 0.43;
+    const w2 = HI * 0.045;
     const start = (Number(kind) * Math.PI) / 2;
     const sweep = (120 * Math.PI) / 180;
     const arc = (ang: number): boolean => {
@@ -133,13 +183,12 @@ function drawHi(kind: 'idle' | number): Float32Array {
         const dy = y + 0.5 - c;
         const d = Math.hypot(dx, dy);
         if (Math.abs(d - rr) <= w2 && arc(Math.atan2(dy, dx))) {
-          blend(buf, x, y, ORANGE.r, ORANGE.g, ORANGE.b, 0.95);
+          blend(buf, x, y, BLUE.r, BLUE.g, BLUE.b, 0.95);
         }
       }
     }
-    // 弧端圆帽
-    blendDot(buf, capA.x, capA.y, w2, ORANGE, 0.95);
-    blendDot(buf, capB.x, capB.y, w2, ORANGE, 0.95);
+    blendDot(buf, capA.x, capA.y, w2, BLUE, 0.95);
+    blendDot(buf, capB.x, capB.y, w2, BLUE, 0.95);
   }
   return buf;
 }

@@ -2,12 +2,14 @@ import { BrowserWindow, ipcMain, screen } from 'electron';
 import * as path from 'path';
 import { isVoiceOn } from './tts';
 import { isAutoReplace } from './textops';
-import { isOrbVisible } from './overlay';
-import { captureScreen } from './screenshot';
+import { isOrbVisible, refreshOverlayFrame } from './overlay';
+import { hardenFramelessWindow } from './frameless-harden';
 
 let panel: BrowserWindow | null = null;
 /** 退场中标志：cancel 后到达的迟到回复不再拉回窗口（白条 bug 根治） */
 let dismissed = false;
+/** 退场期间到达的回复：下次召唤时补展示，避免静默丢失 */
+let pendingReply: string | null = null;
 
 const PANEL_W = 620;
 const PANEL_H = 760; // 大窗口：设置面板内容多（含 MCP 区），需要足够高才能完整展开不滚动
@@ -48,15 +50,44 @@ export function createPanel(): BrowserWindow {
   });
 
   panel.setAlwaysOnTop(true, 'screen-saver');
-  // 默认整体穿透（dock 只占底部一小块），命中元素时渲染层会关闭穿透
-  panel.setIgnoreMouseEvents(true, { forward: true });
+  // 默认整体穿透；forward 只在面板可见时由 armPanelInput() 开启（隐藏期不装全局鼠标钩子）
+  panel.setIgnoreMouseEvents(true);
   // 注意：透明窗口不能用 setContentProtection/WDA —— DWM 会丢弃合成导致窗口不显示
+
+  // ===== 透明窗口标题栏残留治理（面板自身以前也出过「白条」，见顶部 dismissed 注释）=====
+  // 1) 创建即加固：摘掉标题栏样式位 + 关 DWM 非客户区渲染；
+  // 2) 每次显示/隐藏/焦点变化后刷新一次（含覆盖层），把 DWM 残留帧擦掉。
+  hardenFramelessWindow(panel);
+  const refreshAfterEvent = (): void => {
+    hardenFramelessWindow(panel);
+    setTimeout(() => {
+      hardenFramelessWindow(panel);
+      refreshOverlayFrame();
+    }, 80);
+  };
+  panel.on('show', refreshAfterEvent);
+  panel.on('hide', () => { stopHitPolling(); setTimeout(refreshOverlayFrame, 80); });
+  panel.on('focus', () => setTimeout(refreshOverlayFrame, 80));
+  panel.on('blur', () => setTimeout(refreshOverlayFrame, 80));
 
   panel.loadFile(path.join(__dirname, '..', '..', 'src', 'renderer', 'panel.html'));
 
-  // 渲染层穿透切换
+  // 渲染层上报可见卡片矩形（窗口内坐标），用于主进程命中轮询
+  ipcMain.on('panel:hit-rects', (_e, rects: unknown) => {
+    if (!Array.isArray(rects)) { hitRects = []; return; }
+    const out: HitRect[] = [];
+    for (const raw of rects) {
+      const r = raw as { x?: number; y?: number; width?: number; height?: number };
+      const x = Number(r && r.x), y = Number(r && r.y);
+      const w = Number(r && r.width), h = Number(r && r.height);
+      if ([x, y, w, h].every((n) => Number.isFinite(n)) && w > 0 && h > 0) out.push({ x, y, width: w, height: h });
+    }
+    hitRects = out;
+  });
+
+  // 兼容旧渲染层：forward 只在旧通道上使用，新逻辑不依赖它
   ipcMain.on('panel:set-ignore', (_e, v: unknown) => {
-    if (panel && !panel.isDestroyed()) {
+    if (panel && !panel.isDestroyed() && hitRects.length === 0) {
       panel.setIgnoreMouseEvents(!!v, { forward: true });
     }
   });
@@ -98,6 +129,71 @@ function cancelPendingHide(): void {
   collapseToken++;
 }
 
+/**
+ * 点击穿透改为「主进程按光标位置判定」：
+ * 渲染层上报可见卡片矩形（panel:hit-rects），主进程 25ms 采样一次光标，
+ * 在卡片内 → 接收点击；在卡片外 → 穿透给下层应用。
+ *
+ * 为什么不用 setIgnoreMouseEvents(true, {forward:true})：
+ * 该模式依赖 Windows 低级鼠标钩子转发 mousemove，多屏/不同缩放的主副屏下
+ * 会出现「主屏上的面板点不动、副屏正常」这类丢事件问题。轮询与显示器无关。
+ */
+interface HitRect { x: number; y: number; width: number; height: number }
+let hitRects: HitRect[] = [];
+let hitTimer: NodeJS.Timeout | null = null;
+let ignoringNow = true;
+
+function setPanelIgnore(ignore: boolean): void {
+  const w = panel;
+  if (!w || w.isDestroyed()) return;
+  if (ignore === ignoringNow) return;
+  ignoringNow = ignore;
+  w.setIgnoreMouseEvents(ignore);
+}
+
+function pollHit(): void {
+  const w = panel;
+  if (!w || w.isDestroyed() || !w.isVisible()) { stopHitPolling(); return; }
+  const p = screen.getCursorScreenPoint();
+  const b = w.getBounds();
+  const lx = p.x - b.x;
+  const ly = p.y - b.y;
+  let hit = false;
+  for (const r of hitRects) {
+    if (lx >= r.x && lx <= r.x + r.width && ly >= r.y && ly <= r.y + r.height) { hit = true; break; }
+  }
+  setPanelIgnore(!hit);
+}
+
+function startHitPolling(): void {
+  if (!panel || panel.isDestroyed()) return;
+  ignoringNow = false;
+  panel.setIgnoreMouseEvents(false); // 先允许交互，随后按光标位置修正
+  if (!hitTimer) hitTimer = setInterval(pollHit, 25);
+}
+
+function stopHitPolling(): void {
+  if (hitTimer) { clearInterval(hitTimer); hitTimer = null; }
+  hitRects = [];
+  ignoringNow = true;
+  if (panel && !panel.isDestroyed()) panel.setIgnoreMouseEvents(true);
+}
+
+/** 面板可见期间开启命中轮询（文字卡片也复用） */
+export function armPanelInput(): void {
+  startHitPolling();
+}
+function parkPanelInput(): void {
+  stopHitPolling();
+}
+
+function flushPendingReply(): void {
+  if (!pendingReply || !panel || panel.isDestroyed()) return;
+  const text = pendingReply;
+  pendingReply = null;
+  panel.webContents.send('panel:reply', text);
+}
+
 /** 显示面板（召唤：直接展开搜索面板；dock 形态已删除） */
 export function showPanel(): void {
   dismissed = false;
@@ -106,8 +202,9 @@ export function showPanel(): void {
   if (!panel || panel.isDestroyed()) return;
   movePanelNearCursor(); // 提问面板从鼠标右下角展开
   if (!panel.isVisible()) panel.show();
-  pushBackdrop(); // 桌面截屏推给渲染层做液态玻璃背景实层
+  armPanelInput();
   panel.webContents.send('panel:open');
+  flushPendingReply();
   sendMeta();
 }
 
@@ -119,8 +216,9 @@ export function openSearchPanel(): void {
   if (!panel || panel.isDestroyed()) return;
   movePanelNearCursor(); // 打字区从鼠标右下角展开（不固定屏幕中间）
   if (!panel.isVisible()) panel.show();
-  pushBackdrop();
+  armPanelInput();
   panel.webContents.send('panel:search');
+  flushPendingReply();
   sendMeta();
 }
 
@@ -132,7 +230,7 @@ export function openSettingsPanel(): void {
   if (!panel || panel.isDestroyed()) return;
   movePanelDefault(); // 设置面板回屏幕中央（全局操作，不跟鼠标）
   if (!panel.isVisible()) panel.show();
-  pushBackdrop();
+  armPanelInput();
   panel.webContents.send('panel:settings');
   sendMeta();
 }
@@ -144,12 +242,19 @@ function movePanelNearCursor(): void {
   try {
     const cursor = screen.getCursorScreenPoint();
     const [winW, winH] = panel.getSize();
-    const OFF = 28; // 右下偏移：morph 小圆点出现在鼠标右下 28px 处（Gemini 式贴近）
-    let x = Math.round(cursor.x + OFF - winW / 2);
-    let y = Math.round(cursor.y + OFF - winH);
-    const wa = screen.getPrimaryDisplay().workArea;
-    x = Math.max(wa.x, Math.min(x, wa.x + wa.width - winW));
-    y = Math.max(wa.y, Math.min(y, wa.y + wa.height - winH));
+    // 打字卡 460×116 贴光标右下 16px；贴边时翻到左/上侧，再夹到工作区。
+    // 窗口本身是 620×760 的透明舞台，允许部分移出屏幕，只要卡在屏幕内即可。
+    const CARD_W = 460, CARD_H = 116, PAD = 8, GAP = 16;
+    const wa = screen.getDisplayNearestPoint(cursor).workArea;
+    let cardLeft = cursor.x + GAP;
+    if (cardLeft + CARD_W > wa.x + wa.width - PAD) cardLeft = cursor.x - GAP - CARD_W;
+    let cardTop = cursor.y + GAP;
+    if (cardTop + CARD_H > wa.y + wa.height - PAD) cardTop = cursor.y - GAP - CARD_H;
+    cardLeft = Math.max(wa.x + PAD, Math.min(cardLeft, wa.x + wa.width - CARD_W - PAD));
+    cardTop = Math.max(wa.y + PAD, Math.min(cardTop, wa.y + wa.height - CARD_H - PAD));
+    // 卡在窗口内是底部居中：left offset=(winW-CARD_W)/2，top offset=winH-CARD_H
+    const x = Math.round(cardLeft - (winW - CARD_W) / 2);
+    const y = Math.round(cardTop - (winH - CARD_H));
     panel.setPosition(x, y);
   } catch { /* 定位失败不阻塞面板展开 */ }
 }
@@ -158,20 +263,11 @@ function movePanelNearCursor(): void {
 function movePanelDefault(): void {
   if (!panel || panel.isDestroyed()) return;
   try {
-    const { width, height } = screen.getPrimaryDisplay().workAreaSize;
-    const x = Math.round((width - PANEL_W) / 2);
-    const y = Math.max(0, height - 130 - PANEL_H);
+    const wa = screen.getPrimaryDisplay().workArea;
+    const x = Math.round(wa.x + (wa.width - PANEL_W) / 2);
+    const y = Math.max(wa.y, wa.y + wa.height - 130 - PANEL_H);
     panel.setPosition(x, y);
   } catch { /* 忽略 */ }
-}
-
-/** 推送桌面截屏（面板玻璃背景实层；静默失败不阻塞面板展开） */
-function pushBackdrop(): void {
-  void captureScreen().then((shot) => {
-    if (shot && panel && !panel.isDestroyed() && !panel.webContents.isDestroyed()) {
-      panel.webContents.send('panel:backdrop', shot.dataUrl);
-    }
-  });
 }
 
 /** morph 收起并隐藏窗口（提交问题后调用：视线回到球，面板整体退场） */
@@ -183,6 +279,7 @@ export function collapsePanel(): void {
       if (token !== collapseToken) return; // 期间被重新 show/回复到达 → 取消隐藏
       // 等 morph 动画（约 0.4s）结束后再隐藏窗口，避免动画中途窗口消失的生硬感
       if (panel && !panel.isDestroyed() && !panel.webContents.isDestroyed()) {
+        parkPanelInput(); // 先撤 forward 钩子再隐藏
         panel.hide();
       }
     }, 420);
@@ -191,17 +288,26 @@ export function collapsePanel(): void {
 
 export function hidePanel(): void {
   dismissed = true;
-  if (panel && !panel.isDestroyed()) panel.hide();
+  if (panel && !panel.isDestroyed()) {
+    parkPanelInput();
+    panel.hide();
+  }
 }
 
 /** 显示长回答：退场中（dismissed）迟到回复静默丢弃，不把窗口拉回成白条；
  *  提问后窗口已隐藏但用户在等回复 → 拉回展开 */
 export function showReply(text: string): void {
-  if (!panel || panel.isDestroyed() || dismissed) return;
+  if (!panel || panel.isDestroyed()) return;
+  if (dismissed) {
+    // 用户已按 Esc 退场：不把窗口拉回；保留到下次召唤时展示（修复“回答有时有、有时没有”）
+    pendingReply = text;
+    return;
+  }
   cancelPendingHide(); // 回复在 collapse 的 420ms 隐藏窗口内到达：取消隐藏，否则刚展开就被藏
   if (!panel.isVisible()) {
-    panel.show();
-    pushBackdrop();
+    // 回复是只读展示：showInactive 不抢用户当前应用的键盘焦点
+    panel.showInactive();
+    armPanelInput();
   }
   panel.webContents.send('panel:reply', text);
 }

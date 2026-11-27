@@ -1,14 +1,14 @@
 /**
- * 覆盖层渲染：跟随鼠标的液态玻璃智能球 + 语音胶囊（声波可视化）+ 教学指路层。
+ * 覆盖层渲染：跟随鼠标的蓝色星芒精灵 + 语音胶囊（声波可视化）+ 教学指路层。
  *
  * 状态模型：
- *   mode: 'follow'  默认 —— 球弹簧惯性跟随鼠标右下角（语音/打字时也跟随：鼠标伴侣不离手）
- *         'guide'   教学态 —— 召唤后球飞到目标按钮圈住指路
- *   shape: 'ball' | 'capsule'
+ *   mode: 'follow'  默认 —— 星芒弹簧惯性跟随鼠标右下角（语音/打字时也跟随：鼠标伴侣不离手）
+ *         'guide'   教学态 —— 召唤后精灵飞到目标按钮圈住指路
+ *   shape: 'ball' | 'capsule' | 'rect'
  *
- * 球是 DOM #orb（CSS 玻璃 + backdrop-filter 兜底 + SVG 折射），内部 #wave canvas 画声波；
- * 高亮圈 / 气泡 / 思考三点画在 #stage canvas 上。
- * 球中心位置由弹簧积分器逐帧写 transform（不参与 CSS transition）。
+ * 精灵是 DOM #orb（白底扁平：ball 纯蓝星芒 / capsule 白卡 / rect 蓝环），内部 #wave 画声波；
+ * 拖尾画在 #stage canvas 上，气泡是独立白卡 DOM。
+ * 中心位置由弹簧积分器逐帧写 transform（不参与 CSS transition）。
  */
 (function () {
   // ---- 错误上报（渲染层无 Node，走 IPC 让主进程写日志） ----
@@ -29,9 +29,8 @@
   const stage = document.getElementById('stage');
   const orb = document.getElementById('orb');
   const wave = document.getElementById('wave');
-  const glassBody = orb.querySelector('.glass-body');
-  const bdEl = glassBody ? glassBody.querySelector('.backdrop') : null;
-  if (!stage || !orb || !wave || !glassBody || !bdEl) { report('init', 'missing #stage/#orb/#wave/.glass-body/.backdrop'); return; }
+  const attachStrip = document.getElementById('attachstrip');
+  if (!stage || !orb || !wave) { report('init', 'missing #stage/#orb/#wave'); return; }
   const sctx = stage.getContext('2d');
   const wctx = wave.getContext('2d');
 
@@ -39,10 +38,8 @@
   const ORB_R = 11;                 // 星芒半径（直径 22px：四角星角细腰窄，视觉重量 ≈ 16px 圆球，随行不抢镜）
   const CAPSULE_W = 160, CAPSULE_H = 44; // 语音胶囊不变小（可读性优先：声波+文字是功能件）
   const FOLLOW_DX = 18, FOLLOW_DY = 18;  // 跟随偏移随球同缩（球小了贴太近会盖住光标热点）
-  const SPRING_K = 140;             // 弹簧刚度（跟手度）
-  const SPRING_C = 18;              // 阻尼（惯性/回弹）
-  // 纯白玻璃体系（与球/面板同源）：墨灰主文字 + 灰蓝交互色；橙仅留给改写动作（DOM 层）
-  const COLORS = { ink: '#3F3F46', mute: '#8C8C8C', glassEdge: 'rgba(124, 147, 184, 0.55)' };
+  const SPRING_K = 700;             // 弹簧刚度（跟手度：越大越贴手；稳态滞后≈速度×C/K≈5%）
+  const SPRING_C = 38;              // 阻尼（惯性/回弹；ζ≈0.72，跟得快又不过冲）
 
   // ---- 弹簧物理 ----
   let px = -200, py = -200;   // 当前位置（球中心，DIP）
@@ -50,7 +47,37 @@
   let tx = 0, ty = 0;         // 目标
   let mouse = { x: -200, y: -200 };
   let lastT = 0;
-  let hoverPhase = 0;
+  let lastDrawX = -999, lastDrawY = -999; // 上次写入 DOM 的位置（0.5px 阈值节流）
+
+  // ---- 蓝色鼠标拖尾（只在语音/打字态出现，2026-11-25 v2：更长、更连续、去掉逐帧模糊）----
+  // 手感：尾巴长短改 TRAIL_MS；粗细/亮度改下面 stamp 参数（trailSprite 的半径/透明度）。
+  const TRAIL_MS = 520;            // 拖尾记忆时长（ms）：越长尾巴越长
+  const TRAIL_MAX_PTS = 64;        // 采样点上限
+  const TRAIL_MIN_STEP = 2;        // 移动 ≥2 DIP 才记点（滤掉抖动）
+  const TRAIL_TELEPORT = 220;      // 单帧跳变 >220 DIP 视为瞬移：清空重来（防跨屏拉一条直线）
+  let trailPts = [];               // [{x,y,t}]（DIP）
+  let trailLast = null;
+
+  // 预渲染柔光笔刷（radial gradient）。拖尾用「沿路径盖章」的方式画：
+  //  - 连续（相邻 stamp 间距 5 DIP，半径到 10 DIP，完全重叠 → 不再一段一段）；
+  //  - 柔光（笔刷自带高斯式渐变），且**零逐帧 ctx.filter 模糊**——
+  //    之前每帧 blur 一次全屏描边是"桌面卡、语音栏不跟手"的根因。
+  let trailSprite = null;
+  function initTrailSprite() {
+    const S = 64;
+    const c = document.createElement('canvas');
+    c.width = S; c.height = S;
+    const g = c.getContext('2d');
+    const grad = g.createRadialGradient(S / 2, S / 2, 0, S / 2, S / 2, S / 2);
+    grad.addColorStop(0, 'rgba(150,185,255,0.95)');
+    grad.addColorStop(0.35, 'rgba(59,111,245,0.55)');
+    grad.addColorStop(0.72, 'rgba(42,91,224,0.20)');
+    grad.addColorStop(1, 'rgba(42,91,224,0)');
+    g.fillStyle = grad;
+    g.fillRect(0, 0, S, S);
+    trailSprite = c;
+  }
+  initTrailSprite();
 
   // ---- 模式 / 形状 ----
   let mode = 'follow';        // follow | guide（语音态也 follow：胶囊大间距贴鼠标右下）
@@ -62,24 +89,370 @@
   let bubbleText = '';
   let thinking = false, thinkText = '', thinkStart = 0;
 
+  // ---- 光标动效（双层光标的动态层）：鼠标即灵标本体，流光溢彩（豆包风格） ----
+  // idle=静态蓝箭头（系统 .cur 保底，overlay 不画）；listen=流光随音量呼吸扩散；think=高亮弧加速旋转。
+  // 实现：色环描边/双层发光 = 启动时预生成位图（零逐帧开销）；每帧只 drawImage + 3 段高亮弧。
+  let cursorFX = 'idle';
+  // 光标接管总开关（与 main/cursor-takeover.ts 的 CURSORMIND_CURSOR 保持一致）：
+  // 关闭时既不隐藏系统光标、也不在 overlay 上画「箭头+流光」——否则会和真光标叠成两只。
+  let CURSOR_TAKEOVER_ENABLED = false;
+  // 光标 UI 小样：保留系统光标（静态自定义图），overlay 只画音量辉光，不 blank
+  let CURSOR_GLOW_ONLY = false;
+  const cursorImg = new Image();
+  cursorImg.src = './assets/cursor-base.png'; // 圆润蓝箭头（与系统 .cur 同图）
+  const CURSOR_W = 49, CURSOR_H = 56;         // 原图 512×584 等比；热点 = 尖端 (7,0)
+  // —— 色相序列：青→蓝→紫→深粉→粉→橙→黄（沿轮廓循环）——
+  const FX_HUES = [186, 225, 265, 300, 330, 20, 50];
+  function fxHueAt(t) {
+    const p = t * FX_HUES.length;
+    const i = Math.floor(p) % FX_HUES.length;
+    const j = (i + 1) % FX_HUES.length;
+    const f = p - Math.floor(p);
+    const a = FX_HUES[i], b = FX_HUES[j];
+    const d = ((b - a + 540) % 360) - 180;
+    return (a + d * f + 360) % 360;
+  }
+  const FX_PAD = 12;
+  let CUR_OUTLINE = null;   // 真实轮廓（PNG 像素追踪，img.onload 后就绪）
+  let fxRing = null, fxSoft = null, fxInner = null; // 色环位图（轮廓就绪后生成）
+  let fxLine = null, FX_NORMALS = null;             // 散射母线位图 / 轮廓外法线表（粒子飞散方向）
+
+  function fxBlur(src, blurPx) {
+    const c = document.createElement('canvas');
+    c.width = src.width; c.height = src.height;
+    const g = c.getContext('2d');
+    g.filter = 'blur(' + blurPx + 'px)';
+    g.drawImage(src, 0, 0);
+    return c;
+  }
+  function makeRing(width, light, alpha) {
+    const c = document.createElement('canvas');
+    c.width = CURSOR_W + FX_PAD * 2; c.height = CURSOR_H + FX_PAD * 2;
+    const g = c.getContext('2d');
+    g.translate(FX_PAD, FX_PAD);
+    g.lineWidth = width; g.lineCap = 'round'; g.lineJoin = 'round';
+    g.globalAlpha = alpha;
+    for (let i = 0; i < CUR_OUTLINE.length; i++) {
+      const p0 = CUR_OUTLINE[i], p1 = CUR_OUTLINE[(i + 1) % CUR_OUTLINE.length];
+      g.strokeStyle = 'hsl(' + fxHueAt(i / CUR_OUTLINE.length).toFixed(0) + ', 100%, ' + light + '%)';
+      g.beginPath(); g.moveTo(p0[0], p0[1]); g.lineTo(p1[0], p1[1]); g.stroke();
+    }
+    return c;
+  }
+
+  /** 从 PNG 像素追踪真实外轮廓：逐行扫 alpha 左右边界（箭头每行单连续段，
+   *  左链+右链反转拼闭环）→ 等弧长重采样 160 点 → 缩放到 49×56 显示坐标。
+   *  手工顶点近似已弃（描边歪进本体里的根因——PNG 圆角比近似顶点夸张得多）。 */
+  function traceCursorOutline() {
+    try {
+      const c = document.createElement('canvas');
+      c.width = 512; c.height = 584;
+      const g = c.getContext('2d', { willReadFrequently: true });
+      g.drawImage(cursorImg, 0, 0);
+      const d = g.getImageData(0, 0, 512, 584).data;
+      const left = [], right = [];
+      for (let y = 0; y < 584; y++) {
+        let xl = -1, xr = -1;
+        for (let x = 0; x < 512; x++) {
+          if (d[(y * 512 + x) * 4 + 3] > 96) { if (xl < 0) xl = x; xr = x; }
+        }
+        if (xl >= 0) { left.push([xl, y]); right.push([xr, y]); }
+      }
+      if (left.length < 8) return;
+      const ringRaw = left.concat(right.slice().reverse()); // 顺时针闭环
+      // 等弧长重采样 → 160 点，同时缩放到显示坐标
+      const k = CURSOR_W / 512;
+      const lens = []; let total = 0;
+      for (let i = 0; i < ringRaw.length; i++) {
+        const a = ringRaw[i], b = ringRaw[(i + 1) % ringRaw.length];
+        const l = Math.hypot((b[0] - a[0]) * k, (b[1] - a[1]) * k);
+        lens.push(l); total += l;
+      }
+      const STEP = total / 160;
+      const out = [];
+      let acc = 0, si = 0;
+      for (let dd = 0; dd < total; dd += STEP) {
+        while (acc + lens[si] < dd && si < lens.length) { acc += lens[si]; si++; }
+        const a = ringRaw[si], b = ringRaw[(si + 1) % ringRaw.length];
+        const t = (dd - acc) / (lens[si] || 1);
+        out.push([(a[0] + (b[0] - a[0]) * t) * k, (a[1] + (b[1] - a[1]) * t) * k]);
+      }
+      CUR_OUTLINE = out;
+      fxRing = makeRing(2.2, 66, 0.92);
+      fxSoft = fxBlur(fxRing, 9);
+      fxInner = fxBlur(fxRing, 3);
+      fxLine = makeRing(1.5, 70, 1.0);  // 细亮彩线：散射扩散波的母本（每波一次 drawImage 缩放）
+      // 外向法线表：切线旋转 90°，dot 中心校正朝外，归一化（粒子沿法线飞散）
+      let cx = 0, cy = 0;
+      for (let i = 0; i < CUR_OUTLINE.length; i++) { cx += CUR_OUTLINE[i][0]; cy += CUR_OUTLINE[i][1]; }
+      cx /= CUR_OUTLINE.length; cy /= CUR_OUTLINE.length;
+      FX_NORMALS = CUR_OUTLINE.map(function (p, i) {
+        const a = CUR_OUTLINE[(i - 1 + CUR_OUTLINE.length) % CUR_OUTLINE.length];
+        const b = CUR_OUTLINE[(i + 1) % CUR_OUTLINE.length];
+        let nx = b[1] - a[1], ny = -(b[0] - a[0]);
+        if (nx * (p[0] - cx) + ny * (p[1] - cy) < 0) { nx = -nx; ny = -ny; }
+        const l = Math.hypot(nx, ny) || 1;
+        return [nx / l, ny / l];
+      });
+    } catch (e) {
+      report('cursorfx', 'outline trace 失败: ' + e);
+    }
+  }
+  /** 主进程配置：enabled=替换系统光标；glowOnly=保留系统光标，只叠加音量辉光 */
+  function applyCursorConfig(cmd) {
+    CURSOR_TAKEOVER_ENABLED = !!cmd.enabled;
+    CURSOR_GLOW_ONLY = !!cmd.glowOnly;
+    document.body.classList.toggle('cursor-ui', CURSOR_TAKEOVER_ENABLED);
+    document.body.classList.toggle('cursor-glow-only', CURSOR_GLOW_ONLY);
+    if (CURSOR_TAKEOVER_ENABLED && !CURSOR_GLOW_ONLY) {
+      if (cursorImg.complete && cursorImg.naturalWidth > 0) traceCursorOutline();
+      else cursorImg.onload = traceCursorOutline;
+    }
+  }
+
+  if (CURSOR_TAKEOVER_ENABLED) {
+    if (cursorImg.complete && cursorImg.naturalWidth > 0) traceCursorOutline();
+    else cursorImg.onload = traceCursorOutline;
+  }
+
+  let fxOffset = 0;   // 高亮弧相位（draw 循环推进）
+  // —— 散射流光：轮廓形扩散波 + 法线粒子飞散（listen 音量驱动节奏；think 恒速环绕甩出）——
+  // 可调手感：波间隔 waveGap（1.15-vol*0.55 s）、粒子速率（2+vol*40 /s）、外飞速度 sp（20-50 px/s）、
+  //           粒子寿命（0.55-0.9s）、波扩散速率（s += 1.1/s）——实测偏弱/偏强单点改这里
+  let fxParts = [];      // 粒子 [{x,y,vx,vy,hue,life,max,w}]（stage 坐标）
+  let fxWaves = [];      // 扩散波 [{s,a}]（s=轮廓缩放倍数，a=透明度）
+  let fxWaveAcc = 0;     // 波发射计时（s）
+  let fxEmitAcc = 0;     // 粒子发射累积器（个）
+  let fxLastT = 0;       // 上一帧时间戳（drawCursorFX 自算 dt）
+
+  // ===== 光标 UI 小样：保留系统自定义光标，只在它周围叠加音量辉光 =====
+  let glowHalo = null;
+  let glowParts = [], glowWaves = [], glowLastT = 0, glowEmitAcc = 0, glowWaveAcc = 0, glowHue = 0;
+  function makeGlowHalo() {
+    const c = document.createElement('canvas');
+    const S = 256; c.width = S; c.height = S;
+    const g = c.getContext('2d');
+    const gr = g.createRadialGradient(S / 2, S / 2, 0, S / 2, S / 2, S / 2);
+    gr.addColorStop(0, 'rgba(130, 230, 255, 0.95)');
+    gr.addColorStop(0.22, 'rgba(90, 150, 255, 0.55)');
+    gr.addColorStop(0.5, 'rgba(185, 110, 255, 0.28)');
+    gr.addColorStop(0.76, 'rgba(255, 110, 190, 0.12)');
+    gr.addColorStop(1, 'rgba(0,0,0,0)');
+    g.fillStyle = gr; g.fillRect(0, 0, S, S);
+    return c;
+  }
+  /** 音量驱动的彩色辉光 + 散射粒子/圆环（不画箭头，不碰系统光标） */
+  function drawCursorGlow(now) {
+    if (!glowHalo) glowHalo = makeGlowHalo();
+    const vol = Math.max(0, Math.min(1, volSmooth || 0));
+    const dt = glowLastT ? Math.min(0.05, (now - glowLastT) / 1000) : 0.016;
+    glowLastT = now;
+    const mx = mouse.x, my = mouse.y;
+    sctx.save();
+    sctx.globalCompositeOperation = 'lighter';
+    // 柔光晕：说话越大越亮、越铺开
+    const size = 150 + vol * 190;
+    sctx.globalAlpha = 0.30 + vol * 0.5;
+    sctx.drawImage(glowHalo, mx - size / 2, my - size / 2, size, size);
+    // 第二层小核心，增强“炸开”感
+    const core = 46 + vol * 60;
+    sctx.globalAlpha = 0.18 + vol * 0.35;
+    sctx.drawImage(glowHalo, mx - core / 2, my - core / 2, core, core);
+    // 扩散圆环：音量越大越快
+    glowWaveAcc += dt;
+    const waveGap = 1.05 - vol * 0.55;
+    if (glowWaveAcc >= waveGap) {
+      glowWaveAcc = 0;
+      glowWaves.push({ r: 18, a: 0.55, hue: (glowHue += 37) % 360 });
+    }
+    // 粒子：从光标周围向外散射
+    glowEmitAcc += (3 + vol * 55) * dt;
+    if (glowEmitAcc > 20) glowEmitAcc = 20;
+    let budget = 14;
+    while (glowEmitAcc >= 1 && glowParts.length < 80 && budget-- > 0) {
+      glowEmitAcc -= 1;
+      const a = Math.random() * Math.PI * 2;
+      const r = 10 + Math.random() * 10;
+      const sp = 35 + Math.random() * 60 + vol * 90;
+      glowParts.push({
+        x: mx + Math.cos(a) * r, y: my + Math.sin(a) * r,
+        vx: Math.cos(a) * sp, vy: Math.sin(a) * sp,
+        hue: (a * 180 / Math.PI + 190 + Math.random() * 40) % 360,
+        life: 0.45 + Math.random() * 0.35, max: 0.8, w: 1 + Math.random() * 1.2,
+      });
+    }
+    glowParts = glowParts.filter((q) => {
+      q.x += q.vx * dt; q.y += q.vy * dt;
+      q.vx *= (1 - dt * 0.9); q.vy *= (1 - dt * 0.9);
+      q.life -= dt;
+      return q.life > 0;
+    });
+    glowWaves = glowWaves.filter((w) => { w.r += dt * (60 + vol * 90); w.a -= dt * 0.75; return w.a > 0; });
+    for (const w of glowWaves) {
+      sctx.globalAlpha = Math.max(0, w.a);
+      sctx.strokeStyle = 'hsl(' + Math.round(w.hue) + ', 100%, 72%)';
+      sctx.lineWidth = 1.6;
+      sctx.beginPath(); sctx.arc(mx, my, w.r, 0, Math.PI * 2); sctx.stroke();
+    }
+    sctx.lineCap = 'round';
+    for (const q of glowParts) {
+      sctx.globalAlpha = Math.max(0, q.life / q.max) * 0.85;
+      sctx.strokeStyle = 'hsl(' + Math.round(q.hue) + ', 100%, 74%)';
+      sctx.lineWidth = q.w;
+      sctx.beginPath(); sctx.moveTo(q.x, q.y); sctx.lineTo(q.x - q.vx * 0.06, q.y - q.vy * 0.06); sctx.stroke();
+    }
+    sctx.restore();
+  }
+
+  function setCursorFX(fx) {
+    if (!CURSOR_TAKEOVER_ENABLED) return; // 功能已停用：不动系统光标、不画流光
+    if (fx === cursorFX) return;
+    cursorFX = fx;
+    if (!orbVisible || !api) return;
+    if (fx === 'idle') {
+      fxParts = []; fxWaves = []; fxWaveAcc = 0; fxEmitAcc = 0; // 散射残留清空（idle 不画，防闪残影）
+      glowParts = []; glowWaves = []; glowEmitAcc = 0; glowWaveAcc = 0; glowLastT = 0;
+      if (api.cursorImage) api.cursorImage();
+    }
+    else if (!CURSOR_GLOW_ONLY) {
+      if (api.cursorBlank) api.cursorBlank(); // 老模式：藏系统光标，overlay 画箭头+流光
+    }
+  }
+  /** 画光标本体 + 流光溢彩（draw 循环顶层；listen/think 态才画）
+   *  三层：预生成双层发光位图 → 3 段白亮高亮弧（生长/旋转）→ 箭头 PNG → 色环描边。 */
+  function drawCursorFX(now) {
+    if (cursorFX === 'idle') return;
+    if (CURSOR_GLOW_ONLY) { drawCursorGlow(now); return; } // 系统光标保留，只叠辉光
+    if (!CUR_OUTLINE || !fxRing) return;
+    const mx = mouse.x, my = mouse.y;
+    const vol = volSmooth || 0;
+    const isThink = cursorFX === 'think';
+    sctx.save();
+    // 热点 (7,0) 对齐鼠标位；绘制原点 = 光标左上角
+    const ox = mx - 7, oy = my - 0;
+    // —— ③ 双层发光（预生成位图，lighter）——
+    sctx.globalCompositeOperation = 'lighter';
+    const breath = isThink ? 0.95 : (0.8 + vol * 0.45); // 听：随音量呼吸；思考：恒亮
+    sctx.globalAlpha = 0.42 * breath;
+    sctx.drawImage(fxSoft, ox - FX_PAD, oy - FX_PAD);
+    sctx.globalAlpha = 0.78 * breath;
+    sctx.drawImage(fxInner, ox - FX_PAD, oy - FX_PAD);
+    // —— ② 生长高亮弧：3 段白亮弧沿轮廓移动（听=随音量加速；思考=快速环绕）——
+    const speed = isThink ? 0.0028 : (0.0011 + vol * 0.0016);
+    fxOffset = (fxOffset + speed) % 1;
+    const N = CUR_OUTLINE.length;
+    const SEGLEN = 14;
+    sctx.strokeStyle = 'rgba(255, 255, 255, 0.9)';
+    sctx.lineWidth = 2.4;
+    sctx.lineCap = 'round';
+    for (let k = 0; k < 3; k++) {
+      const head = Math.floor(((k / 3) + fxOffset) * N) % N;
+      sctx.beginPath();
+      for (let i = 0; i <= SEGLEN; i++) {
+        const p = CUR_OUTLINE[(head + i) % N];
+        if (i === 0) sctx.moveTo(ox + p[0], oy + p[1]); else sctx.lineTo(ox + p[0], oy + p[1]);
+      }
+      sctx.stroke();
+    }
+    // —— ②' 散射流光：轮廓形扩散波 + 法线粒子（lighter 继承高亮弧的混合态）——
+    if (fxLine && FX_NORMALS) {
+      const fxdt = fxLastT ? Math.min(0.05, (now - fxLastT) / 1000) : 0.016;
+      fxLastT = now;
+      // 波发射：listen 音量越大间隔越短（1.15s→0.6s）；think 0.5s 恒速环绕扩散
+      fxWaveAcc += fxdt;
+      const waveGap = isThink ? 0.5 : (1.15 - vol * 0.55);
+      if (fxWaveAcc >= waveGap) { fxWaveAcc = 0; fxWaves.push({ s: 1.02, a: 0.5 }); }
+      // 粒子发射：listen 静音 2/s → 说话 42/s（音量驱动散射强度）；think 26/s 恒速
+      fxEmitAcc += (isThink ? 26 : 2 + vol * 40) * fxdt;
+      if (fxEmitAcc > 20) fxEmitAcc = 20; // 卡顿恢复防雪崩
+      let budget = 12;                     // 单帧发射上限
+      while (fxEmitAcc >= 1 && fxParts.length < 90 && budget-- > 0) {
+        fxEmitAcc -= 1;
+        const idx = (Math.random() * N) | 0;
+        const p = CUR_OUTLINE[idx], n = FX_NORMALS[idx];
+        const sp = 20 + Math.random() * 30;                 // 法向外飞速度 px/s
+        let vx2 = n[0] * sp + (Math.random() - 0.5) * 14;   // + 随机扰动
+        let vy2 = n[1] * sp + (Math.random() - 0.5) * 14;
+        if (isThink) {                                      // 思考态：切向甩出（环绕感）
+          const sgn = Math.random() < 0.5 ? -1 : 1;
+          vx2 += n[1] * 55 * sgn; vy2 += -n[0] * 55 * sgn;
+        }
+        fxParts.push({ x: ox + p[0], y: oy + p[1], vx: vx2, vy: vy2,
+          hue: (fxHueAt(idx / N) + Math.random() * 24 - 12 + 360) % 360, // 与发射点轮廓色同源
+          life: 0.55 + Math.random() * 0.35, max: 0.9, w: 1 + Math.random() });
+      }
+      fxParts = fxParts.filter(function (q) {
+        q.x += q.vx * fxdt; q.y += q.vy * fxdt;
+        q.vx *= (1 - fxdt * 0.7); q.vy *= (1 - fxdt * 0.7); // 散射减速，飘散感
+        q.life -= fxdt;
+        return q.life > 0;
+      });
+      fxWaves = fxWaves.filter(function (w2) {
+        w2.s += fxdt * 1.1; w2.a -= fxdt * 0.5;
+        return w2.a > 0;
+      });
+      // 波：细彩线母本围绕光标中心等比放大（每波一次 drawImage，零逐段开销）
+      for (let wi = 0; wi < fxWaves.length; wi++) {
+        const w2 = fxWaves[wi];
+        sctx.globalAlpha = w2.a;
+        sctx.drawImage(fxLine,
+          ox + CURSOR_W / 2 - (FX_PAD + CURSOR_W / 2) * w2.s,
+          oy + CURSOR_H / 2 - (FX_PAD + CURSOR_H / 2) * w2.s,
+          (CURSOR_W + FX_PAD * 2) * w2.s, (CURSOR_H + FX_PAD * 2) * w2.s);
+      }
+      // 粒子：沿速度反向拖尾短线（轮廓色相，渐隐）
+      sctx.lineCap = 'round';
+      for (let pi = 0; pi < fxParts.length; pi++) {
+        const q = fxParts[pi];
+        sctx.globalAlpha = Math.max(0, q.life / q.max) * 0.85;
+        sctx.strokeStyle = 'hsl(' + q.hue.toFixed(0) + ', 100%, 72%)';
+        sctx.lineWidth = q.w;
+        sctx.beginPath();
+        sctx.moveTo(q.x, q.y);
+        sctx.lineTo(q.x - q.vx * 0.08, q.y - q.vy * 0.08);
+        sctx.stroke();
+      }
+    }
+    // —— ① 箭头本体（PNG）——
+    sctx.globalCompositeOperation = 'source-over';
+    sctx.globalAlpha = 1;
+    sctx.drawImage(cursorImg, ox, oy, CURSOR_W, CURSOR_H);
+    // —— ①' 色环描边（贴顶，lighter）——
+    sctx.globalCompositeOperation = 'lighter';
+    sctx.globalAlpha = 0.9;
+    sctx.drawImage(fxRing, ox - FX_PAD, oy - FX_PAD);
+    sctx.restore();
+  }
+
   // ---- 语音状态 ----
   let listening = false;
   let audioCtx = null, analyser = null, micStream = null;
   let volSmooth = 0;
 
-  // ---- 圈选 2.0 墨迹（复刻 heyClicky：采集器发点 → dwell 收笔 + 闭合粗检） ----
-  let rideTrail = null;      // 本次笔画点列 [{x,y,t}]（DIP，主进程 pointerRide 发来）
-  let rideTrailAlpha = 0;   // 渐隐透明度（非闭合墨迹丢弃用）
+  // ---- 圈选手势识别（2026-11-25 重构）----
+  // 语音/打字态期间采集鼠标轨迹，静默识别"绕圈"手势；识别到就静默记下这一笔（不上报视觉反馈），
+  // 等用户提问时把圈住区域裁图发给大模型。蓝色拖尾只在这两个输入态出现（rideSession）。
+  let rideTrail = null;      // 本次手势的轨迹点列 [{x,y,t}]（DIP，主进程 pointerRide 发来）
   let dwellTimer = null;    // 静止收笔计时器
   const DWELL_MS = 600;     // 静止 600ms → 收笔（任务书 §5）
+  const RIDE_SPEED_MIN = 240;       // DIP/s：圈选手势的最小速度（普通拖动够不到净转角，不会误判）
+  const RIDE_TURN_MIN = 150;        // 度：窗口内净转角（直线≈0、来回≈0，绕圈才够）
+  const RIDE_TURN_WINDOW_MS = 900;  // 转角/包围盒统计窗口
+  const RIDE_ARC_MS = 900;          // 激活时回填多久的轨迹（保证整圈都在）
+  const RIDE_BUF_MAX = 400;         // 静默缓冲上限（约 6s）
+  const RIDE_MIN_DIAG = 70;         // DIP：圈的最小包围盒对角线（太小不算）
+  const RIDE_TELEPORT = 5000;       // DIP/s：超过视为"光标瞬移"（脚本注入/切换显示器），该段轨迹作废
+  let rideBuf = [];                 // 静默缓冲：全部点（不画）
+  let rideAngles = [];              // [{t,a}] 净转角样本（滑动窗口）
+  let rideTurn = 0;                 // 窗口内净转角（度）
+  let rideActive = false;           // 圈选手势已激活（正在绕圈）
+  let rideSession = false;          // 圈选采集会话中（语音/打字态）：蓝色拖尾只在这期间显示
 
-  // ---- 鼠标画圈（lasso）状态：用户笔迹层，与精灵白色指路圈区分 ----
-  let lassoPts = null;        // 轨迹点（DIP）
-  let lassoRect = null;       // 包围盒
-  let lassoBubble = '';
-  let lassoStart = 0;         // 激活时刻（气泡显示窗口用）
-  let lassoAlpha = 0;
-  let lassoDying = false;     // 渐隐中（收到 lassoClear）
+  // ---- 图片附件浮条（语音胶囊上方；只展示，不可点） ----
+  let attachItems = [];
+  let capturing = false;
+  let captureTimer = 0;
+  let lastStripKey = '';
 
   // ---- 球可见性（设置面板开关；隐藏 = 球 DOM display:none，指令/指路层/语音链路全保留） ----
   let orbVisible = true;
@@ -124,15 +497,20 @@
         case 'dblNext': abortListening(); break; // 双击 ~ 的第二击：取消录音态，下一步由主进程 nextStep 推进
         case 'setOrbVisible': setOrbVisible(cmd.visible); break;
         case 'asrResult': onAsrResult(cmd.text); break;
-        case 'lasso': startLasso(cmd.points, cmd.rect, cmd.bubble); break;
-        case 'lassoClear': fadeOutLasso(); break;
         case 'pointerRidePoint': onRidePoint(cmd.point); break; // 圈选 2.0 采集发点
         case 'pointerRideStop': onRideStop(); break;            // 采集停：终段清理墨迹
-        case 'envFrame': break; // 球迁 DOM 后折射已由 CSS 处理，环境帧弃用
+        case 'attachments': onAttachments(cmd.items); break;    // 附件快照（语音浮条）
+        case 'captureMode': setCaptureMode(!!cmd.on); break;    // 实时截图兜底：隐藏整层
+        case 'warmCapture': document.body.classList.toggle('warm-capture', !!cmd.on); break;
+        case 'cursorConfig': applyCursorConfig(cmd); break;
       }
     });
     api.onCursor(function (p) {
-      if (p && typeof p.x === 'number') mouse = { x: p.x, y: p.y };
+      if (p && typeof p.x === 'number') {
+        mouse = { x: p.x, y: p.y };
+        // 首次收到坐标：星芒直接贴到手边，避免从屏幕左上角飞入
+        if (px < -100) { px = p.x + FOLLOW_DX; py = p.y + FOLLOW_DY; }
+      }
     });
   }
 
@@ -142,135 +520,182 @@
     applyOrbVisible();
   }
 
-  // ================= iOS 液态玻璃实层（orb / 气泡共用；透镜不铺实层） =================
-  // 透明窗口里 backdrop-filter 采不到桌面（Chromium 只采本页合成树），
-  // 真磨砂/折射必须由「截屏实层」承载（同 panel 玻璃机制）：
-  //   .backdrop 层吃主进程截屏（orb:capture-backdrop），随元素移动平移 background-position。
-  // 玻璃材质库（两套预设，后续可扩展）：
-  //   「磨砂玻璃」frostChain —— 低通透高可读（重磨砂+增饱和）：语音胶囊/指导气泡/思考气泡；
-  //   「纯透明镜片」（无 chain）—— 零模糊零折射零染色，中心直透真实桌面（清晰度 100%）：
-  //     指路透镜。玻璃性格只留在边缘（CSS specular 镜面环 + 白描边环）。
-  //     不铺实层的根因：折射链位移会扭曲目标 + 截屏有 DPI 缩放误差，都会让目标看不清。
-  let glassHandle = null;      // orb 折射链 handle
-  let bubbleHandle = null;     // 指路文字气泡折射链
-  let thinkHandle = null;      // 思考气泡折射链
-  let backdropUrl = '';         // 共享截屏（一次截屏喂所有玻璃实层）
-  let curW = ORB_R * 2, curH = ORB_R * 2; // orb 当前盒尺寸（rect 态随目标变，实层定位用）
-
-  function applyBackdrop(bd) {
-    if (!bd || !backdropUrl) return;
-    bd.style.backgroundImage = 'url(' + backdropUrl + ')';
-    bd.style.backgroundSize = window.innerWidth + 'px ' + window.innerHeight + 'px';
-  }
-  /** 请求主进程截屏喂玻璃实层（失败静默：染色玻璃仍可用）；一张图喂 orb + 气泡 */
-  function refreshBackdrop() {
-    if (!api || !api.captureBackdrop) return;
-    api.captureBackdrop().then(function (url) {
-      if (!url) return;
-      backdropUrl = url;
-      applyBackdrop(bdEl);
-      if (bubbleShown) applyBackdrop(bubbleBd);
-      if (thinkShown) applyBackdrop(thinkBd);
-    }).catch(function () {});
-  }
-  function detachChain(h) { if (h) h.detach(); return null; }
-  /** 「磨砂玻璃」：折射链（liquid-glass.js）+ 重磨砂叠其上（iOS Vibrancy）——低通透高可读 */
-  function frostChain(body, bd, blurPx) {
-    if (!body || !bd) return null;
-    bd.style.display = '';
-    bd.style.filter = '';
-    var h = window.LiquidGlass ? window.LiquidGlass.apply(body, bd) : null;
-    bd.style.filter += ' blur(' + blurPx + 'px) saturate(180%) brightness(1.06)';
-    return h;
-  }
-  function setGlassFrost(mode) {
-    glassHandle = detachChain(glassHandle);
-    if (mode === 'ball') {
-      bdEl.style.display = '';
-      bdEl.style.filter = 'blur(3px) saturate(180%) brightness(1.08)';
-      applyBackdrop(bdEl); // 从透镜回球态：实层被清过，重铺
-    } else if (mode === 'capsule') {
-      glassHandle = frostChain(glassBody, bdEl, 6);
-      // 截屏延后 600ms：错开进语音瞬间的峰值（getUserMedia 麦克风冷启动 + pointerRide 启动
-      // + desktopCapturer 同步编码会卡主进程 → 鼠标轮询断流 → 指针「卡一下」；旧图先顶着用）
-      setTimeout(function () {
-        if (shape === 'capsule') refreshBackdrop(); // 仍在胶囊态才刷（磨砂内容与真实桌面同步）
-      }, 600);
-    } else if (mode === 'rect') {
-      // 指路透镜：「纯透明镜片」——不铺实层：中心 100% 直透真实桌面（零模糊零折射），
-      // 目标像素级清晰。玻璃性格只在边缘（CSS specular 镜面环 + 白描边环）。
-      bdEl.style.display = 'none';
-      bdEl.style.filter = '';
-      bdEl.style.backgroundImage = '';
-    } else {
-      bdEl.style.filter = '';
-    }
-  }
-  /** 玻璃实层跟随元素：bd 显示的恰好是元素盖住的屏幕区域（旧图平移，磨砂下无感）。
-   *  尺寸由调用方缓存传入（60fps 读 offsetWidth 会强制 layout） */
-  function syncBackdropPos(bd, x, y, w, h) {
-    if (!bd || !bd.style.backgroundImage) return;
-    bd.style.backgroundPosition = Math.round(-(x - w / 2)) + 'px ' + Math.round(-(y - h / 2)) + 'px';
-  }
-
-  // ================= 指路/思考文字气泡（玻璃 DOM，替代 canvas 绘制） =================
+  // ================= 指路/思考文字气泡（白底扁平卡，替代 canvas 绘制） =================
   const bubbleEl = document.getElementById('bubble');
-  const bubbleBody = bubbleEl ? bubbleEl.querySelector('.glass-body') : null;
-  const bubbleBd = bubbleBody ? bubbleBody.querySelector('.backdrop') : null;
   const bubbleTxt = bubbleEl ? bubbleEl.querySelector('.btxt') : null;
   const thinkEl = document.getElementById('thinkbubble');
-  const thinkBody = thinkEl ? thinkEl.querySelector('.glass-body') : null;
-  const thinkBd = thinkBody ? thinkBody.querySelector('.backdrop') : null;
   const thinkTxtEl = thinkEl ? thinkEl.querySelector('.btxt') : null;
   let bubbleShown = false, bubbleW = 0, bubbleH = 0, bubbleMeasure = false;
   let thinkShown = false, thinkW = 0, thinkH = 0, thinkMeasure = false;
+  /** 回复接力：思考气泡（三点）的位置 → 回复气泡日常位置，让回复「从打字气泡里冒出来」 */
+  let bubbleHandoff = null;
+  const BUBBLE_HANDOFF_MS = 320;      // 接力滑行时长
+  const BUBBLE_HANDOFF_MAX_DELAY = 900; // 思考气泡消失太久就不做接力（避免隔空飞）
 
-  // ================= 改动一：逐词浮现（打字机节奏，复刻 heyClicky RevealChunks） =================
-  // 中英文分词用 Intl.Segmenter（中文无空格，split(' ') 会整句一个 span 失效）；
-  // 老内核兕底整段直出。动画只动 opacity/transform 不动布局 → 测量/折射链/背板全不受影响。
-  const WORD_STEP_MS = 56;   // 词间阶梯节奏；中文词比英文短，48~64ms 手感区间
+  // ===== 回复浮现：打字气泡 → 逐词长出来 =====
+  // 不再是「整段先占满、词逐个亮」：词一段段插进 DOM，气泡随行增长；
+  // 三颗打字点始终挂在文字末尾，折行后自动跟到下一行行末；
+  // 超过 max-height 时卡内用 rAF 指数缓动跟随最新一行（不整块跳变）。
+  const BUBBLE_WORD_MS = 40;         // 每批词的节奏
+  const BUBBLE_MAX_REVEAL_MS = 2800; // 长回复总时长上限（批次自动加密）
+  const BUBBLE_CARET_TAIL_MS = 520;  // 出完后打字点停留时长
+  let bubbleRevealToken = 0;
+  let bubbleScrollRaf = 0;
 
-  function renderBubbleWords(host, text) {
-    host.textContent = '';
-    if (!window.Intl || !Intl.Segmenter) { host.textContent = text; return; } // 老内核兕底整段直出
-    const seg = new Intl.Segmenter(undefined, { granularity: 'word' });
-    let i = 0;
-    for (const { segment: s } of seg.segment(text)) {
-      if (/^\s+$/.test(s)) { host.appendChild(document.createTextNode(s)); continue; } // 保留原空白，不干扰排版
-      const el = document.createElement('span');
-      el.className = 'bw';
-      el.textContent = s;
-      el.style.animationDelay = (i++ * WORD_STEP_MS) + 'ms';
-      host.appendChild(el);
+  /** 中英文统一分词；无 Segmenter 的老内核按「汉字单字 / 拉丁词块 / 空白」兜底 */
+  function segmentBubbleText(text) {
+    const s = String(text || '');
+    const out = [];
+    if (window.Intl && Intl.Segmenter) {
+      const seg = new Intl.Segmenter(undefined, { granularity: 'word' });
+      for (const part of seg.segment(s)) out.push(part.segment);
+      return out;
     }
+    const re = /[一-鿿]|[^\s一-鿿]+|\s+/g;
+    let m;
+    while ((m = re.exec(s))) out.push(m[0]);
+    return out;
+  }
+
+  function stopBubbleScroll() {
+    if (bubbleScrollRaf) { cancelAnimationFrame(bubbleScrollRaf); bubbleScrollRaf = 0; }
+  }
+
+  function cancelBubbleReveal() {
+    bubbleRevealToken++;
+    stopBubbleScroll();
+  }
+
+  /** 卡内平滑跟随最新一行：气泡不可点，永远贴底；指数缓动，帧率无关 */
+  function smoothBubbleToBottom() {
+    if (!bubbleEl || bubbleScrollRaf) return;
+    const tick = () => {
+      bubbleScrollRaf = 0;
+      const max = Math.max(0, bubbleEl.scrollHeight - bubbleEl.clientHeight);
+      const delta = max - bubbleEl.scrollTop;
+      // 2.5px 内直接吸附：scrollTop 会被取整，缓动残留 1~2px 会原地空转
+      if (delta <= 2.5) { bubbleEl.scrollTop = max; return; }
+      bubbleEl.scrollTop += delta * 0.34;
+      bubbleScrollRaf = requestAnimationFrame(tick);
+    };
+    bubbleScrollRaf = requestAnimationFrame(tick);
+  }
+
+  /** 把一个词段插到打字点之前；换行转 <br>，纯空白保留为文本节点（不干扰折行） */
+  function appendBubblePart(part, caret) {
+    if (!bubbleTxt || part == null) return;
+    for (const chunk of String(part).split(/(\r?\n)/)) {
+      if (!chunk) continue;
+      if (chunk === '\n' || chunk === '\r\n') {
+        bubbleTxt.insertBefore(document.createElement('br'), caret);
+      } else if (/^\s+$/.test(chunk)) {
+        bubbleTxt.insertBefore(document.createTextNode(chunk), caret);
+      } else {
+        const span = document.createElement('span');
+        span.className = 'bw';
+        span.textContent = chunk;
+        bubbleTxt.insertBefore(span, caret);
+      }
+    }
+  }
+
+  /** 打字点气泡：先只有三点，回复从它前面逐词长出来 */
+  function revealBubbleText(text) {
+    cancelBubbleReveal();
+    const token = bubbleRevealToken;
+    const parts = segmentBubbleText(text);
+    bubbleTxt.textContent = '';
+    bubbleTxt.style.transform = '';
+    bubbleEl.scrollTop = 0;
+
+    const caret = document.createElement('span');
+    caret.className = 'bubble-caret';
+    caret.setAttribute('aria-hidden', 'true');
+    caret.innerHTML = '<i></i><i></i><i></i>';
+    bubbleTxt.appendChild(caret);
+    bubbleMeasure = true;
+    smoothBubbleToBottom();
+
+    if (parts.length === 0) { caret.classList.add('done'); return; }
+
+    const reduced = window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+    if (reduced) {
+      for (const p of parts) appendBubblePart(p, caret);
+      caret.classList.add('done');
+      bubbleMeasure = true;
+      return;
+    }
+
+    // 长回复按批浮现：总时长不超过上限，短回复一批一个词
+    const maxTicks = Math.max(1, Math.ceil(BUBBLE_MAX_REVEAL_MS / BUBBLE_WORD_MS));
+    const batch = Math.max(1, Math.ceil(parts.length / maxTicks));
+    let i = 0;
+
+    const tick = () => {
+      if (token !== bubbleRevealToken) return;
+      for (let n = 0; n < batch && i < parts.length; n++) {
+        appendBubblePart(parts[i++], caret);
+      }
+      bubbleMeasure = true; // 尺寸变了：下个绘制帧重新测量并跟随定位
+      smoothBubbleToBottom();
+      if (i < parts.length) {
+        setTimeout(tick, BUBBLE_WORD_MS);
+        return;
+      }
+      // 收尾：点停留片刻后淡出；节点留在原地不摘除（移除末尾节点会触发滚动归位）
+      setTimeout(() => {
+        if (token !== bubbleRevealToken) return;
+        caret.classList.add('done');
+        // 补几拍贴底，防浏览器在动画收尾时把 scrollTop 归位到顶部
+        const pin = () => {
+          if (token !== bubbleRevealToken) return;
+          bubbleEl.scrollTop = Math.max(0, bubbleEl.scrollHeight - bubbleEl.clientHeight);
+        };
+        pin();
+        setTimeout(pin, 120);
+        setTimeout(pin, 360);
+      }, BUBBLE_CARET_TAIL_MS);
+    };
+    setTimeout(tick, 40);
   }
 
   function showTextBubble(text) {
     if (!bubbleEl || !bubbleTxt || !text) { hideTextBubble(); return; }
     if (bubbleEl.__t !== text) {
       bubbleEl.__t = text;
-      renderBubbleWords(bubbleTxt, text); // 逐词浮现：词 span 阶梯淡入（CSS .bw）
-      bubbleHandle = detachChain(bubbleHandle); // 尺寸变了：重建折射链
+      revealBubbleText(text); // 逐词长出来 + 行尾打字点
       bubbleMeasure = true;
     }
     if (!bubbleShown) {
       bubbleShown = true;
       bubbleMeasure = true;
-      refreshBackdrop(); // 新一轮显示：截屏换新
-      bubbleEl.style.display = 'inline-flex';
+      bubbleEl.style.display = 'block';
     }
     if (bubbleMeasure) {
       bubbleMeasure = false;
       bubbleW = Math.round(bubbleEl.offsetWidth);
       bubbleH = Math.round(bubbleEl.offsetHeight);
-      if (!bubbleHandle) bubbleHandle = frostChain(bubbleBody, bubbleBd, 5);
-      applyBackdrop(bubbleBd);
+    }
+    // 接力起跑：第一次真正显示时，从思考气泡中心开始（延迟过久则放弃）
+    if (bubbleHandoff && !bubbleHandoff.started) {
+      if (performance.now() - bubbleHandoff.at <= BUBBLE_HANDOFF_MAX_DELAY) {
+        bubbleHandoff.started = true;
+        bubbleHandoff.startAt = performance.now();
+      } else {
+        bubbleHandoff = null;
+      }
     }
   }
   function hideTextBubble() {
     if (!bubbleShown) return;
+    cancelBubbleReveal();
+    bubbleHandoff = null;
     bubbleShown = false;
-    if (bubbleEl) bubbleEl.style.display = 'none';
+    if (bubbleEl) {
+      bubbleEl.style.display = 'none';
+      bubbleEl.__t = null; // 下次同文本重新浮现（气泡内容已清空）
+    }
+    if (bubbleTxt) bubbleTxt.textContent = '';
   }
   function showThinkBubble(text) {
     if (!thinkEl || !thinkTxtEl) { hideThinkBubble(); return; }
@@ -278,21 +703,17 @@
       thinkEl.__t = text;
       thinkTxtEl.textContent = text || '';
       thinkTxtEl.style.display = text ? '' : 'none';
-      thinkHandle = detachChain(thinkHandle);
       thinkMeasure = true;
     }
     if (!thinkShown) {
       thinkShown = true;
       thinkMeasure = true;
-      refreshBackdrop();
       thinkEl.style.display = 'inline-flex';
     }
     if (thinkMeasure) {
       thinkMeasure = false;
       thinkW = Math.round(thinkEl.offsetWidth);
       thinkH = Math.round(thinkEl.offsetHeight);
-      if (!thinkHandle) thinkHandle = frostChain(thinkBody, thinkBd, 4);
-      applyBackdrop(thinkBd);
     }
   }
   function hideThinkBubble() {
@@ -300,13 +721,17 @@
     thinkShown = false;
     if (thinkEl) thinkEl.style.display = 'none';
   }
-  /** 气泡定位 + 实层平移（draw 循环里逐帧；clamp 防出屏） */
-  function placeBubble(el, bd, w, h, bx, by) {
+  /** 气泡定位（draw 循环里逐帧；clamp 防出屏） */
+  function placeBubble(el, w, h, bx, by) {
     if (!el) return;
     bx = Math.max(8, Math.min(window.innerWidth - w - 8, bx));
     by = Math.max(8, Math.min(window.innerHeight - h - 8, by));
-    el.style.transform = 'translate3d(' + Math.round(bx) + 'px,' + Math.round(by) + 'px,0)';
-    syncBackdropPos(bd, bx, by, w, h);
+    const tx = Math.round(bx), ty = Math.round(by);
+    // 位置未变不写 style：避免每帧触发样式重算 + 透明窗重合成
+    if (el.__bx === tx && el.__by === ty) return;
+    el.__bx = tx;
+    el.__by = ty;
+    el.style.transform = 'translate3d(' + tx + 'px,' + ty + 'px,0)';
   }
 
   // ================= 改动二：翻转滞回定位（复刻 heyClicky CursorAdjacentPlacement） =================
@@ -344,17 +769,15 @@
 
   function setShape(s, w, h) {
     if (s === 'rect') {
-      // 指路透镜态：贴合目标元素的整片 iOS 玻璃（磨砂+折射+镜面环），白描边负责「指」
+      // 指路环：贴合目标元素，蓝色描边负责「指」
       shape = 'rect';
-      orb.classList.remove('capsule');
+      orb.classList.remove('ball', 'capsule');
       orb.classList.add('rect');
       orb.style.width = w + 'px';
       orb.style.height = h + 'px';
       orb.style.borderRadius = '12px';
       orb.style.marginLeft = (-w / 2) + 'px';
       orb.style.marginTop = (-h / 2) + 'px';
-      curW = w; curH = h;
-      setGlassFrost('rect');
       scheduleWave();
       return;
     }
@@ -362,23 +785,21 @@
     shape = s;
     orb.classList.remove('rect');
     if (s === 'capsule') {
+      orb.classList.remove('ball');
       orb.classList.add('capsule');
       orb.style.width = CAPSULE_W + 'px';
       orb.style.height = CAPSULE_H + 'px';
       orb.style.borderRadius = (CAPSULE_H / 2) + 'px';
       orb.style.marginLeft = (-CAPSULE_W / 2) + 'px';
       orb.style.marginTop = (-CAPSULE_H / 2) + 'px';
-      setGlassFrost('capsule');
-      curW = CAPSULE_W; curH = CAPSULE_H;
     } else {
       orb.classList.remove('capsule');
+      orb.classList.add('ball');
       orb.style.width = (ORB_R * 2) + 'px';
       orb.style.height = (ORB_R * 2) + 'px';
       orb.style.borderRadius = '50%';
       orb.style.marginLeft = (-ORB_R) + 'px';
       orb.style.marginTop = (-ORB_R) + 'px';
-      setGlassFrost('ball');
-      curW = ORB_R * 2; curH = ORB_R * 2;
     }
     scheduleWave();
   }
@@ -418,7 +839,6 @@
   function goTo(rect, bubble) {
     if (listening) abortListening();
     else resetToBall();
-    refreshBackdrop(); // 起飞前截屏：透镜本体已不需实层（纯透明），此屏供指路文字气泡用
     tx = rect.x + rect.width / 2;
     ty = rect.y + rect.height / 2;
     targetRect = rect;
@@ -431,7 +851,6 @@
   function goToPosition(position, bubble) {
     if (listening) abortListening();
     else resetToBall();
-    refreshBackdrop(); // 同 goTo：起飞前截屏供指路气泡
     tx = position.x; ty = position.y;
     targetRect = null;
     bubbleText = bubble || '';
@@ -444,7 +863,8 @@
     thinking = true;
     thinkText = text || '';
     thinkStart = performance.now();
-    orb.classList.add('busy'); // 星芒缓旋（#orb.busy #spark：spark-spin）
+    orb.classList.add('busy'); // 星芒旋转：正在想
+    setCursorFX('think'); // 光标动效：AI 在转（旋转弧光接管指针）
     if (mode === 'follow') {
       // 异常时序：未召唤先思考，飞入中心待命
       flyIn('left');
@@ -454,8 +874,25 @@
     thinking = false;
     thinkText = '';
     orb.classList.remove('busy');
+    setCursorFX('idle'); // 回静态蓝箭头（系统保底）
   }
-  function setBubble(text) { bubbleText = text || ''; stopThinking(); }
+  function setBubble(text) {
+    // 正在显示的三点气泡 → 记下它的位置，回复气泡从这里「冒出来」，再滑到日常位置
+    bubbleHandoff = null;
+    if (thinking && thinkShown && thinkEl) {
+      bubbleHandoff = {
+        x: thinkEl.__bx || 0,
+        y: thinkEl.__by || 0,
+        w: thinkW,
+        h: thinkH,
+        at: performance.now(),
+        started: false,
+        startAt: 0,
+      };
+    }
+    bubbleText = text || '';
+    stopThinking();
+  }
   function clear() { targetRect = null; bubbleText = ''; }
 
   function flyOut() {
@@ -490,56 +927,217 @@
     guideState = 'idle';
   }
 
-  // ================= 鼠标画圈（lasso）：橙色用户笔迹 + 渐隐 =================
-  // 橙 #F97316 = 用户主动发起的动作色（与 textcard 替换按钮同源）；
-  // 精灵自己的指路圈是白色——「用户圈」和「精灵圈」一眼可分。
-  function startLasso(points, rect, bubble) {
-    if (!points || points.length < 2) return;
-    rideTrail = null; // 收笔成功：进行中墨迹交给正式橙圈，避免双线
-    lassoPts = points;
-    lassoRect = rect || null;
-    lassoBubble = bubble || '';
-    lassoStart = performance.now();
-    lassoAlpha = 1;
-    lassoDying = false;
+  // ================= 圈选 2.0：手势识别 + dwell 收笔 + 闭合粗检 =================
+  // 语音/打字态才采集（rideSession）；静默识别绕圈手势，收笔成功就静默上报主进程暂存，
+  // 不上报任何视觉反馈（没有橙圈、没有"圈好了"气泡）。用户随后提问时由主进程裁图问答。
+  // 第二收笔通道：pointerRideStop（ASR 提交 / 双击 / Esc / 撤胶囊）。
+  function resetRide(keepBuf) {
+    rideAngles = [];
+    rideTurn = 0;
+    rideActive = false;
+    if (!keepBuf) rideBuf = [];
   }
 
-  // ================= 圈选 2.0：dwell 收笔 + 闭合粗检（任务书 §4.2/§4.3） =================
-  // 采集为「移动触发制」：静止即断流，dwell = DWELL_MS 内无新点 → 收笔。
-  // 第二收笔通道：pointerRideStop（开口说话后 ASR 提交/双击/Esc）→ 未闭合墨迹直接渐隐。
+  /** 静默缓冲里「这次快速笔画」的起点：从最近往前扫，遇到停顿或慢速段就截断，
+   *  避免把用户移动到目标位置的慢速路径也画进圈里。 */
+  function fastBurstStart() {
+    for (let i = rideBuf.length - 1; i >= 1; i--) {
+      const a = rideBuf[i - 1], b = rideBuf[i];
+      const dt = Math.max(0.008, (b.t - a.t) / 1000);
+      const sp = Math.hypot(b.x - a.x, b.y - a.y) / dt;
+      if (b.t - a.t > 140 || sp < 260) return i; // 慢速/停顿之后的第一个点 = 快速笔画起点
+    }
+    return 0;
+  }
+
   function onRidePoint(pt) {
     if (!pt || typeof pt.x !== 'number') return;
-    if (rideTrailAlpha < 1) rideTrailAlpha = 1; // 首点即亮（初始 0 的坑）；渐隐中被新笔画覆盖也拉回
-    if (!rideTrail) rideTrail = [];
-    rideTrail.push(pt);
+    rideSession = true; // 语音/打字态采集会话进行中（蓝色拖尾据此显示）
+    const p = { x: pt.x, y: pt.y, t: (typeof pt.t === 'number' ? pt.t : Date.now()) };
+
+    // 断点保护：光标瞬移（脚本注入 / 切换显示器 / 极端甩动）时上一段轨迹作废——
+    // 否则一次跳变会被算成"高速转弯"，误触发手势。
+    if (rideBuf.length) {
+      const prev = rideBuf[rideBuf.length - 1];
+      const gap = p.t - prev.t;
+      const jumpSpeed = Math.hypot(p.x - prev.x, p.y - prev.y) / Math.max(0.008, gap / 1000);
+      if (jumpSpeed > RIDE_TELEPORT || gap > 220) {
+        rideBuf = [p];
+        rideAngles = [];
+        rideTurn = 0;
+        rideActive = false;
+        clearTimeout(dwellTimer);
+        dwellTimer = null;
+        return;
+      }
+    }
+
+    rideBuf.push(p);
+    if (rideBuf.length > RIDE_BUF_MAX) rideBuf.splice(0, rideBuf.length - RIDE_BUF_MAX);
+
+    // —— 速度 / 净转角（最近 3 点；停顿后角度样本作废，防静止把转角算歪）——
+    const n = rideBuf.length;
+    let speed = 0;
+    if (n >= 2) {
+      const a = rideBuf[n - 2], b = rideBuf[n - 1];
+      const dt = Math.max(0.008, (b.t - a.t) / 1000);
+      speed = Math.hypot(b.x - a.x, b.y - a.y) / dt;
+    }
+    if (n >= 3) {
+      const a = rideBuf[n - 3], b = rideBuf[n - 2], c = rideBuf[n - 1];
+      if (c.t - b.t > 200) { rideAngles = []; rideTurn = 0; }
+      const v1x = b.x - a.x, v1y = b.y - a.y;
+      const v2x = c.x - b.x, v2y = c.y - b.y;
+      if (Math.hypot(v1x, v1y) > 1 && Math.hypot(v2x, v2y) > 1) {
+        const ang = Math.atan2(v1x * v2y - v1y * v2x, v1x * v2x + v1y * v2y) * 180 / Math.PI;
+        rideAngles.push({ t: c.t, a: ang });
+        rideTurn += ang;
+      }
+      const cut = c.t - RIDE_TURN_WINDOW_MS;
+      while (rideAngles.length && rideAngles[0].t < cut) rideTurn -= rideAngles.shift().a;
+    }
+
+    // —— 窗口内包围盒对角线（判断"圈得够大"）——
+    let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity, cnt = 0;
+    const cutT = p.t - RIDE_TURN_WINDOW_MS;
+    for (let i = rideBuf.length - 1; i >= 0; i--) {
+      const q = rideBuf[i];
+      if (q.t < cutT) break;
+      cnt++;
+      if (q.x < minX) minX = q.x;
+      if (q.x > maxX) maxX = q.x;
+      if (q.y < minY) minY = q.y;
+      if (q.y > maxY) maxY = q.y;
+    }
+    const diag = cnt >= 2 ? Math.hypot(maxX - minX, maxY - minY) : 0;
+
+    // —— 手势激活：速度够 + 在绕圈 + 圈够大（静默，不做视觉反馈）——
+    if (!rideActive && speed >= RIDE_SPEED_MIN && Math.abs(rideTurn) >= RIDE_TURN_MIN &&
+        diag >= RIDE_MIN_DIAG && cnt >= 8) {
+      rideActive = true;
+      const from = rideBuf[fastBurstStart()];
+      const fromT = from ? from.t : p.t - RIDE_ARC_MS;
+      rideTrail = rideBuf.filter(function (q) { return q.t >= fromT; }).slice(-160);
+      report('lasso', '手势识别 speed=' + speed.toFixed(0) + ' turn=' + rideTurn.toFixed(0) +
+        ' diag=' + diag.toFixed(0) + ' pts=' + cnt);
+    }
+
+    if (rideActive) {
+      if (!rideTrail) rideTrail = [];
+      const last = rideTrail[rideTrail.length - 1];
+      if (!last || last.x !== p.x || last.y !== p.y) {
+        rideTrail.push({ x: p.x, y: p.y, t: p.t });
+        if (rideTrail.length > 300) rideTrail.splice(0, rideTrail.length - 300);
+      }
+    }
+
+    // —— dwell 收笔（静止 600ms）：手势闭合就静默上报，供提问时裁图问答 ——
     clearTimeout(dwellTimer);
     dwellTimer = setTimeout(function () {
       dwellTimer = null;
-      if (rideTrail && rideTrail.length >= 10 && closesLikeLoop(rideTrail)) {
-        // 收笔成功 → 主进程暂存轨迹 + 永久橙圈反馈（新 lasso 指令接管渲染）
-        if (api && api.strokeFinish) api.strokeFinish(rideTrail.map(function (p) { return { x: p.x, y: p.y }; }));
-        rideTrail = null;
-      } else {
-        // 非圈墨迹：渐隐丢弃，不打扰用户
-        rideTrailAlpha = 1; // draw 循环里按非活跃渐隐
+      if (rideActive) {
+        const closed = !!(rideTrail && rideTrail.length >= 10 && closesLikeLoop(rideTrail));
+        report('lasso', 'dwell 收笔 pts=' + (rideTrail ? rideTrail.length : 0) + ' closed=' + closed);
+        if (closed) {
+          // 只上报数据，不做任何视觉反馈（没有橙圈/气泡）；用户提问时再裁图问答
+          if (api && api.strokeFinish) api.strokeFinish(rideTrail.map(function (q) { return { x: q.x, y: q.y }; }));
+          rideTrail = null;
+        }
       }
+      resetRide(false);
     }, DWELL_MS);
   }
 
-  /** 采集停止（语音回合结束/双击/Esc/撤胶囊）：未闭合墨迹渐隐丢弃 */
+  /** 采集停止（ASR 提交 / 双击 / Esc / 撤胶囊 / 打字提交）：结束会话 + 结算未收笔的圈 */
   function onRideStop() {
+    rideSession = false; // 蓝色拖尾只在语音/打字态显示：会话结束即停采样并立即消失
+    trailPts.length = 0;
+    trailLast = null;
     clearTimeout(dwellTimer);
     dwellTimer = null;
-    if (rideTrail && rideTrail.length >= 10 && closesLikeLoop(rideTrail)) {
+    if (rideActive && rideTrail && rideTrail.length >= 10 && closesLikeLoop(rideTrail)) {
       // 停止前刚好静止收笔：也结算一次（防用户画完圈立即提交语音的竞态）
-      if (api && api.strokeFinish) api.strokeFinish(rideTrail.map(function (p) { return { x: p.x, y: p.y }; }));
+      if (api && api.strokeFinish) api.strokeFinish(rideTrail.map(function (q) { return { x: q.x, y: q.y }; }));
       rideTrail = null;
-      return;
     }
-    rideTrailAlpha = 1; // draw 循环里渐隐
+    resetRide(false);
+    // 必须在本函数最后回 ack：主进程收到后才会等待裁图/进入提交，确保补发的 strokeFinish 先到
+    if (api && api.pointerRideStopped) api.pointerRideStopped();
   }
 
-  /** 闭合粗检（本地预检，只挡明显无效墨迹，不做识别——任务书 §4.3） */
+  // ================= 图片附件浮条（语音态，只展示） =================
+  function renderAttachStrip() {
+    if (!attachStrip) return;
+    attachStrip.textContent = '';
+    for (const a of attachItems) {
+      const d = document.createElement('div');
+      d.className = 'astrip-thumb' + (a.status === 'pending' ? ' pending' : '');
+      if (a.status !== 'pending' && a.thumbDataUrl) {
+        const img = document.createElement('img');
+        img.src = a.thumbDataUrl;
+        img.alt = '';
+        d.appendChild(img);
+      }
+      attachStrip.appendChild(d);
+    }
+    lastStripKey = '';
+  }
+
+  function onAttachments(items) {
+    attachItems = Array.isArray(items) ? items : [];
+    renderAttachStrip();
+  }
+
+  function setCaptureMode(on) {
+    capturing = !!on;
+    document.body.classList.toggle('capturing', capturing);
+    if (on) {
+      trailPts.length = 0;
+      trailLast = null;
+      clearTimeout(captureTimer);
+      captureTimer = setTimeout(function () {
+        capturing = false;
+        document.body.classList.remove('capturing');
+      }, 1500);
+      requestAnimationFrame(function () {
+        requestAnimationFrame(function () {
+          if (api && api.captureReady) api.captureReady();
+        });
+      });
+    } else {
+      clearTimeout(captureTimer);
+    }
+  }
+
+  /** 浮条跟随语音胶囊：默认在上方，顶部空间不足翻到下方；中心对齐、屏内 clamp */
+  function updateAttachStrip() {
+    if (!attachStrip) return;
+    const show = !!(listening && orbVisible && attachItems.length > 0 && !capturing);
+    if (!show) {
+      if (attachStrip.classList.contains('show')) {
+        attachStrip.classList.remove('show');
+        lastStripKey = '';
+      }
+      return;
+    }
+    const n = attachItems.length;
+    const w = n * 44 + (n - 1) * 6 + 8;
+    const h = 52;
+    let top = py - CAPSULE_H / 2 - h - 10;
+    if (top < 8) top = py + CAPSULE_H / 2 + 10;
+    const left = Math.max(w / 2 + 8, Math.min(window.innerWidth - w / 2 - 8, px));
+    if (!attachStrip.classList.contains('show')) attachStrip.classList.add('show');
+    const key = n + ':' + left.toFixed(1) + ':' + top.toFixed(1);
+    if (key !== lastStripKey) {
+      attachStrip.style.transform = 'translate3d(' + left.toFixed(1) + 'px,' + top.toFixed(1) + 'px,0) translateX(-50%)';
+      lastStripKey = key;
+    }
+  }
+
+  /** 闭合粗检（本地预检，只挡明显无效墨迹，不做识别——任务书 §4.3）
+   *  2026-11-25 优化：墨迹是从"快速笔画起点"回填的，圈可能从半路开始（起点≠绝对起笔点），
+   *  所以不只比"最后一点 vs 轨迹首点"，而是比"最后一点 vs 轨迹前 35% 里最近的点"，
+   *  否则画了 3/4 圈收笔会被误判成不闭合（实测：打字态快速圈选收不了笔）。 */
   function closesLikeLoop(pts) {
     if (!pts || pts.length < 10) return false;
     let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
@@ -551,42 +1149,14 @@
     }
     const diag = Math.hypot(maxX - minX, maxY - minY);
     if (diag < 40) return false; // 太小不成圈（屏幕像素）
-    const a = pts[0], b = pts[pts.length - 1];
-    return Math.hypot(a.x - b.x, a.y - b.y) < diag * 0.25; // 起终点距离 < 对角线 25% → 视作闭合
-  }
-
-  function fadeOutLasso() {
-    if (lassoPts) lassoDying = true; // draw 循环里逐帧衰减至消失
-  }
-
-  function drawLasso() {
-    if (!lassoPts || lassoPts.length < 2) return;
-    if (lassoDying) {
-      lassoAlpha -= 0.06; // 60fps 下约 0.3s 消失
-      if (lassoAlpha <= 0) {
-        lassoPts = null; lassoRect = null; lassoBubble = '';
-        lassoDying = false; lassoAlpha = 0;
-        return;
-      }
+    const last = pts[pts.length - 1];
+    const headN = Math.max(3, Math.floor(pts.length * 0.35));
+    let best = Infinity;
+    for (let i = 0; i < headN; i++) {
+      const d = Math.hypot(pts[i].x - last.x, pts[i].y - last.y);
+      if (d < best) best = d;
     }
-    const a = lassoAlpha;
-    sctx.save();
-    sctx.beginPath();
-    sctx.moveTo(lassoPts[0].x, lassoPts[0].y);
-    for (let i = 1; i < lassoPts.length; i++) sctx.lineTo(lassoPts[i].x, lassoPts[i].y);
-    sctx.closePath();
-    // 极淡暖色填充：提示“圈住的区域”，不遮挡内容
-    sctx.fillStyle = 'rgba(249,115,22,' + (0.05 * a).toFixed(3) + ')';
-    sctx.fill();
-    // 笔迹：橙描边 + 自发光
-    sctx.lineWidth = 3;
-    sctx.lineJoin = 'round';
-    sctx.lineCap = 'round';
-    sctx.strokeStyle = 'rgba(249,115,22,' + (0.85 * a).toFixed(3) + ')';
-    sctx.shadowColor = 'rgba(249,115,22,0.35)';
-    sctx.shadowBlur = 6;
-    sctx.stroke();
-    sctx.restore();
+    return best < diag * 0.3; // 收笔点回到轨迹前段的 30% 对角线内 → 视作闭合
   }
 
   // ================= 语音胶囊态（MediaRecorder 录音 → 主进程百炼 ASR） =================
@@ -601,13 +1171,16 @@
 
   async function startListening() {
     listening = true;
-    setShape('capsule');
+    // 光标 UI 小样：不显示语音胶囊，光标本体 + 辉光就是语音态
+    setShape(CURSOR_GLOW_ONLY ? 'ball' : 'capsule');
+    setCursorFX('listen'); // 光标动效：流光扩散接管指针，鼠标在听
     // 语音态也跟随：胶囊贴鼠标右下（大间距，不盖光标/圈画区）；不再停原地
     mode = 'follow';
     guideState = 'idle';
     if (sttEl) sttEl.textContent = '在听…说完再按一次提交';
     await initMic();
     if (!listening) return; // initMic 期间被双击第二击 abort：不启动录音，避免麦克风泄漏
+    // 光标：主进程已常开替换系统箭头为星芒（cursor-takeover.ts），此处无需再加活儿
     startRecording();
   }
 
@@ -615,6 +1188,7 @@
   function finishListening() {
     if (!listening) return;
     listening = false;
+    setCursorFX('idle'); // 光标先回保底（识别过渡期用户可正常用鼠标）
     if (mediaRec && mediaRec.state === 'recording') {
       mediaRec.onstop = function () {
         const blob = new Blob(audioChunks, { type: mediaRec.mimeType || 'audio/webm' });
@@ -636,6 +1210,7 @@
   function abortListening() {
     if (!listening) return; // 幂等护栏：非录音态不动形状，避免误碰指路透镜等状态
     listening = false;
+    setCursorFX('idle'); // 中止：光标回保底
     if (mediaRec && mediaRec.state === 'recording') {
       mediaRec.onstop = null;
       try { mediaRec.stop(); } catch (_) {}
@@ -709,10 +1284,44 @@
   }
 
   // ================= 麦克风 / 声波 =================
+  /** 打开麦克风（带自愈降级）：
+   *  默认设备被禁用/是已断开的虚拟设备时，chromium 会直接 NotFoundError；
+   *  这里按「默认 → 关处理音效 → 逐个枚举输入设备」三级降级，尽量抢到一个能用的麦。 */
+  async function openMicStream() {
+    const relaxed = { echoCancellation: false, noiseSuppression: false, autoGainControl: false };
+    let lastErr = null;
+    try {
+      return await navigator.mediaDevices.getUserMedia({ audio: true });
+    } catch (e) { lastErr = e; }
+    try {
+      return await navigator.mediaDevices.getUserMedia({ audio: relaxed });
+    } catch (e) { lastErr = e; }
+    // Chromium 的两个伪设备 id：默认 / 通信设备（默认设备失效时换这条常常能救回来）
+    for (const id of ['default', 'communications']) {
+      try {
+        return await navigator.mediaDevices.getUserMedia({ audio: Object.assign({ deviceId: { exact: id } }, relaxed) });
+      } catch (e) { lastErr = e; }
+    }
+    try {
+      const devs = await navigator.mediaDevices.enumerateDevices();
+      for (const d of devs) {
+        if (d.kind !== 'audioinput' || !d.deviceId) continue;
+        try {
+          const stream = await navigator.mediaDevices.getUserMedia({
+            audio: Object.assign({ deviceId: { exact: d.deviceId } }, relaxed),
+          });
+          report('mic', 'fallback 设备：' + (d.label || d.deviceId));
+          return stream;
+        } catch (e) { lastErr = e; }
+      }
+    } catch (e) { lastErr = lastErr || e; }
+    throw lastErr || new Error('无可用麦克风');
+  }
+
   async function initMic() {
     if (audioCtx) { if (audioCtx.state === 'suspended') audioCtx.resume(); return; }
     try {
-      const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+      const stream = await openMicStream();
       micStream = stream;
       audioCtx = new (window.AudioContext || window.webkitAudioContext)();
       analyser = audioCtx.createAnalyser();
@@ -721,7 +1330,11 @@
       audioCtx.createMediaStreamSource(stream).connect(analyser);
       // 不 connect(destination)：不播放监听，避免回授
     } catch (e) {
-      report('mic', e && e.name ? e.name : e);
+      const name = e && e.name ? e.name : String(e);
+      report('mic', name + '（三级降级均失败）');
+      if (sttEl) sttEl.textContent = name === 'NotFoundError' ? '没有可用麦克风，检查系统录音设备' : '麦克风打不开：' + name;
+      // 别让胶囊卡死在录音态：2.6s 后自动退回球，用户可以直接再按一次重试
+      setTimeout(function () { if (listening) abortListening(); }, 2600);
     }
   }
 
@@ -750,15 +1363,28 @@
   }
 
   /** 声波可视化：4 条正弦波，振幅随音量变化（静音平缓、说话活跃） */
+  let waveClean = true;
   function drawWave(now) {
     if (wave.width === 0 || wave.height === 0) return;
-    wctx.clearRect(0, 0, wave.width, wave.height);
-    if (!listening) return;
-    const dpr = window.devicePixelRatio || 1;
-    const W = wave.width, H = wave.height;
+    if (!listening) {
+      // 非语音态：只在需要时清一次，避免每帧清小画布触发无谓重绘
+      if (!waveClean) {
+        wctx.clearRect(0, 0, wave.width, wave.height);
+        waveClean = true;
+      }
+      return;
+    }
     const targetVol = readVolume();
     volSmooth += (targetVol - volSmooth) * 0.25; // 低通，防跳
-    orb.style.setProperty('--vol', volSmooth.toFixed(3)); // 音量光环（#orb.capsule::before）随说话膨胀
+    // 光标 UI 小样：语音胶囊隐藏，声波画布不画，但音量仍要更新给辉光用
+    if (CURSOR_GLOW_ONLY) {
+      if (!waveClean) { wctx.clearRect(0, 0, wave.width, wave.height); waveClean = true; }
+      return;
+    }
+    waveClean = false;
+    wctx.clearRect(0, 0, wave.width, wave.height);
+    const dpr = window.devicePixelRatio || 1;
+    const W = wave.width, H = wave.height;
 
     const N = 4;
     const amp = (2.0 + volSmooth * 15.0) * dpr; // 振幅：安静 ~2px，说话 ~17px
@@ -773,7 +1399,7 @@
         const y = yMid + Math.sin(t * Math.PI * 2 * freq + phase) * yAmp;
         if (x === 0) wctx.moveTo(x, y); else wctx.lineTo(x, y);
       }
-      wctx.strokeStyle = 'rgba(90,105,130,' + (0.32 + 0.38 * (1 - k / N)).toFixed(3) + ')';
+      wctx.strokeStyle = 'rgba(59,111,245,' + (0.32 + 0.42 * (1 - k / N)).toFixed(3) + ')';
       wctx.lineWidth = 1.3 * dpr;
       wctx.lineCap = 'round';
       wctx.stroke();
@@ -784,7 +1410,25 @@
   function update(now) {
     const dt = Math.min(0.05, (now - lastT) / 1000 || 0.016);
     lastT = now;
-    hoverPhase += dt * 2.2;
+
+    // —— 蓝色拖尾采样：只在语音/打字（圈选采集会话）期间 ——
+    if (rideSession && orbVisible && mouse.x > -40 && mouse.y > -40) {
+      if (!trailLast) {
+        trailLast = { x: mouse.x, y: mouse.y };
+      }
+      const td = Math.hypot(mouse.x - trailLast.x, mouse.y - trailLast.y);
+      if (td > TRAIL_TELEPORT) {
+        // 光标瞬移（切屏/脚本注入）：清空，不要在屏幕上拉一条长直线
+        trailPts.length = 0;
+        trailLast = { x: mouse.x, y: mouse.y };
+      } else if (td >= TRAIL_MIN_STEP) {
+        trailPts.push({ x: mouse.x, y: mouse.y, t: now });
+        trailLast = { x: mouse.x, y: mouse.y };
+        if (trailPts.length > TRAIL_MAX_PTS) trailPts.splice(0, trailPts.length - TRAIL_MAX_PTS);
+      }
+    }
+    const trailCut = now - TRAIL_MS;
+    while (trailPts.length && trailPts[0].t < trailCut) trailPts.shift();
 
     // 目标：follow 跟鼠标右下角；guide 由指令设置。
     // 胶囊态（语音）用大间距：胶囊 160×44，小偏移会盖住光标和圈画区；
@@ -817,8 +1461,8 @@
           mode = 'follow'; // 退场完成，回跟随
         } else {
           guideState = 'pointing';
-          // 视情况变形状：有矩形目标 → 球 morph 成贴合目标的液态玻璃圆角矩形；
-          // 无矩形（纯定位大区域）→ 保持圆形
+          // 视情况变形状：有矩形目标 → 贴合目标的蓝色指路环；
+          // 无矩形（纯定位大区域）→ 保持星芒
           if (targetRect) {
             const pad = 6;
             setShape('rect', targetRect.width + pad * 2, targetRect.height + pad * 2);
@@ -829,31 +1473,128 @@
       }
     }
 
-    // 写球位置（弹簧逐帧，不参与 CSS transition）；玻璃实层同步平移看「真实桌面区域」
-    orb.style.transform = 'translate3d(' + px.toFixed(1) + 'px,' + py.toFixed(1) + 'px,0)';
-    syncBackdropPos(bdEl, px, py, curW, curH);
+    // 写球位置（弹簧逐帧，不参与 CSS transition）。三形态都可见（ball 星芒常显），
+    // 用 0.5px 位移阈值减少无意义的样式重算。
+    if (orbVisible) {
+      if (Math.abs(px - lastDrawX) > 0.5 || Math.abs(py - lastDrawY) > 0.5) {
+        orb.style.transform = 'translate3d(' + px.toFixed(1) + 'px,' + py.toFixed(1) + 'px,0)';
+        lastDrawX = px;
+        lastDrawY = py;
+      }
+    }
+    updateAttachStrip();
   }
 
+  // ================= 蓝色鼠标拖尾绘制（stamp 叠加版） =================
+  // 沿平滑后的路径按固定间距盖柔光笔刷：相邻戳完全重叠 → 连续不断线；
+  // 半径/透明度从尾到头递增 → 彗尾收窄渐隐；**不再用 ctx.filter 逐帧模糊**（卡顿根因）。
+  function drawMouseTrail(now) {
+    if (!orbVisible || !rideSession) return; // 只在语音/打字态显示
+    if (!trailSprite || trailPts.length < 2) return;
+    const hx = mouse.x, hy = mouse.y;
+    const raw = trailPts.concat([{ x: hx, y: hy }]);
+    // 3 点加权滑动平均：抹掉 60Hz 采样折角，路径更顺
+    const n = raw.length;
+    const path = [];
+    for (let i = 0; i < n; i++) {
+      const a = raw[Math.max(0, i - 1)], b = raw[i], c = raw[Math.min(n - 1, i + 1)];
+      path.push({ x: (a.x + b.x * 2 + c.x) / 4, y: (a.y + b.y * 2 + c.y) / 4 });
+    }
+    // 累计弧长：按距离盖章（不按点数）→ 快慢移动粗细一致，不会一段一段
+    const cum = [0];
+    for (let i = 1; i < path.length; i++) {
+      cum.push(cum[i - 1] + Math.hypot(path[i].x - path[i - 1].x, path[i].y - path[i - 1].y));
+    }
+    const L = cum[cum.length - 1];
+    if (L < 5) return;
+
+    const STAMP_GAP = 4.5;                       // DIP：间距远小于半径 → 视觉连续
+    const stamps = Math.max(3, Math.min(84, Math.ceil(L / STAMP_GAP)));
+
+    sctx.save();
+    sctx.globalCompositeOperation = 'lighter';
+    let seg = 1;
+    for (let k = 1; k <= stamps; k++) {
+      const d = (L * k) / stamps;
+      while (seg < cum.length - 1 && cum[seg] < d) seg++;
+      const d0 = cum[seg - 1], d1 = cum[seg];
+      const t = d1 > d0 ? (d - d0) / (d1 - d0) : 0;
+      const x = path[seg - 1].x + (path[seg].x - path[seg - 1].x) * t;
+      const y = path[seg - 1].y + (path[seg].y - path[seg - 1].y) * t;
+      const f = k / stamps;                      // 0=尾 1=头
+      const rad = 1.6 + 9.0 * Math.pow(f, 0.55); // 半径 1.6 → 10.6 DIP
+      sctx.globalAlpha = 0.55 * Math.pow(f, 0.85); // 尾部也保留 10~20% 亮度 → 视觉尾巴更长
+      sctx.drawImage(trailSprite, x - rad, y - rad, rad * 2, rad * 2);
+    }
+    // 头部补一笔更实的亮蓝：让拖尾"咬住"箭头
+    sctx.globalAlpha = 0.42;
+    sctx.drawImage(trailSprite, hx - 11, hy - 11, 22, 22);
+    sctx.globalAlpha = 1;
+    sctx.globalCompositeOperation = 'source-over';
+
+    // 细亮芯线：一条连续曲线把 stamp 串成"一整条"，消除分段感
+    const grad = sctx.createLinearGradient(path[0].x, path[0].y, hx, hy);
+    grad.addColorStop(0, 'rgba(124,157,255,0)');
+    grad.addColorStop(0.5, 'rgba(92,133,248,0.30)');
+    grad.addColorStop(1, 'rgba(59,111,245,0.62)');
+    sctx.strokeStyle = grad;
+    sctx.lineWidth = 2.2;
+    sctx.lineCap = 'round';
+    sctx.lineJoin = 'round';
+    sctx.beginPath();
+    sctx.moveTo(path[0].x, path[0].y);
+    for (let i = 1; i < path.length - 1; i++) {
+      const mx = (path[i].x + path[i + 1].x) * 0.5;
+      const my = (path[i].y + path[i + 1].y) * 0.5;
+      sctx.quadraticCurveTo(path[i].x, path[i].y, mx, my);
+    }
+    sctx.lineTo(path[path.length - 1].x, path[path.length - 1].y);
+    sctx.stroke();
+    sctx.restore();
+  }
+
+  let stageClean = true; // 画布是否已是"干净透明"：避免每帧 clearRect 触发透明窗全屏重合成（桌面卡顿根因）
+  let lastTrailPaint = 0;
   function draw() {
-    sctx.clearRect(0, 0, stage.width, stage.height);
-    // 指路反馈：不再画跟随鼠标的高亮框（指路靠精灵球飞行定位）；
-    // 文字气泡 = 玻璃 DOM（磨砂+折射+镜面环），贴鼠标右下角（不挡鼠标本体）
+    const now = performance.now();
+    const wantTrail = rideSession && orbVisible && trailPts.length >= 2;
+    const wantCfx = orbVisible && cursorFX !== 'idle';
+    // 拖尾重绘限速 ~60fps：120Hz 屏逐帧重绘收益感知不到，却多花一倍 CPU/GPU
+    const paintTrail = wantTrail && (now - lastTrailPaint >= 15);
+    if (paintTrail || wantCfx) {
+      sctx.clearRect(0, 0, stage.width, stage.height);
+      if (paintTrail) {
+        drawMouseTrail(now); // 蓝色鼠标拖尾（最底层）
+        lastTrailPaint = now;
+      }
+      drawCursorFX(now);     // 光标动效顶层（默认关闭）
+      stageClean = false;
+    } else if (!wantTrail && !wantCfx && !stageClean) {
+      // 上帧有内容、这帧没有了：清一次让画布回到透明，之后不再重复清
+      sctx.clearRect(0, 0, stage.width, stage.height);
+      stageClean = true;
+    }
+    // 指路反馈：不再画跟随鼠标的高亮框（指路靠精灵飞行定位）；
+    // 文字气泡 = 白底扁平卡，贴鼠标右下角（不挡鼠标本体）
     if (bubbleText && mode === 'guide' && (guideState === 'pointing' || guideState === 'idle')) {
       showTextBubble(bubbleText);
       // 滞回定位：默认鼠标右下（净空 24/18 对称），贴边翻另一侧后需反向 24px 才翻回
       const pg = placeAdjacent('guide', mouse.x, mouse.y, bubbleW, bubbleH, 24, 24, 18, 18, true, true);
-      placeBubble(bubbleEl, bubbleBd, bubbleW, bubbleH, pg.bx, pg.by);
-    } else if (lassoPts && !lassoDying && lassoBubble && performance.now() - lassoStart < 8000) {
-      // 圈选气泡：X 居中不翻；Y 默认圈上方（间隙 12），贴上缘翻圈下方（圈底 +12），富余 24px 翻回
-      showTextBubble(lassoBubble);
-      if (lassoRect) {
-        const pl = placeAdjacent('lasso', lassoRect.x + lassoRect.width / 2, lassoRect.y,
-                                 bubbleW, bubbleH, 0, 0, lassoRect.height + 12, 12, false, true, 1, -1);
-        placeBubble(bubbleEl, bubbleBd, bubbleW, bubbleH, pl.bx, pl.by);
-      } else {
-        // 无锚点圈（罕见兕底）：随鼠标右下
-        placeBubble(bubbleEl, bubbleBd, bubbleW, bubbleH, mouse.x + 24, mouse.y + 18);
+      let bx = pg.bx, by = pg.by;
+      // 回复接力：从三点气泡的中心缓出到定位点（气泡会同时长大，起点按当前尺寸对齐中心）
+      if (bubbleHandoff && bubbleHandoff.started) {
+        const p = Math.min(1, (now - bubbleHandoff.startAt) / BUBBLE_HANDOFF_MS);
+        if (p >= 1) {
+          bubbleHandoff = null;
+        } else {
+          const e = 1 - Math.pow(1 - p, 3);
+          const sx = bubbleHandoff.x + bubbleHandoff.w / 2 - bubbleW / 2;
+          const sy = bubbleHandoff.y + bubbleHandoff.h / 2 - bubbleH / 2;
+          bx = sx + (bx - sx) * e;
+          by = sy + (by - sy) * e;
+        }
       }
+      placeBubble(bubbleEl, bubbleW, bubbleH, bx, by);
     } else {
       hideTextBubble();
     }
@@ -861,53 +1602,27 @@
     if (thinking && mode !== 'follow') {
       showThinkBubble(thinkText);
       const pt = placeAdjacent('think', px, py, thinkW, thinkH, 0, 0, 12, 44, false, true, 1, -1);
-      placeBubble(thinkEl, thinkBd, thinkW, thinkH, pt.bx, pt.by);
+      placeBubble(thinkEl, thinkW, thinkH, pt.bx, pt.by);
     } else {
       hideThinkBubble();
     }
-    // 用户画圈层：最上层（用户输入优先于精灵反馈）
-    if (lassoPts) {
-      drawLasso();
-    }
-    // 圈选 2.0 进行中墨迹：浅橙细线实时跟随；
-    // dwellTimer 存活 = 笔画仍在进行（保持亮）；计时器已清 = 判定完毕/停止 → 渐隐归零
-    // （收笔成功时 strokeFinish 上报后主进程下发 lasso 指令 → startLasso 已清 rideTrail，正式橙圈接管）
-    if (rideTrail && rideTrail.length > 1) {
-      if (!dwellTimer) {
-        rideTrailAlpha -= 0.03; // 约 0.55s 消失
-        if (rideTrailAlpha <= 0) { rideTrail = null; }
-      }
-      if (rideTrail) {
-        // 进行中墨迹：与正式橙圈同视觉强度（3.5px + 0.8 透明度 + 发光）——
-        // 之前 2.5px@0.55 在杂色桌面上几乎看不见（用户实测「不显示橙色轨迹」的根因，
-        // 链路本身是通的：Playwright 实证橙色像素渲染正常）
-        sctx.save();
-        sctx.strokeStyle = 'rgba(249, 115, 22, ' + (0.8 * Math.max(0, rideTrailAlpha)).toFixed(3) + ')';
-        sctx.lineWidth = 3.5;
-        sctx.lineJoin = 'round';
-        sctx.lineCap = 'round';
-        sctx.shadowColor = 'rgba(249, 115, 22, 0.3)';
-        sctx.shadowBlur = 5;
-        sctx.beginPath();
-        sctx.moveTo(rideTrail[0].x, rideTrail[0].y);
-        for (let i = 1; i < rideTrail.length; i++) sctx.lineTo(rideTrail[i].x, rideTrail[i].y);
-        sctx.stroke();
-        sctx.restore();
-      }
-    }
+    // 圈选手势不做任何视觉反馈（没有橙圈/气泡）：圈住区域在用户提问时由主进程裁图问模型。
   }
 
+  // 帧率上限：120Hz 屏上 rAF 会跑满 120fps，透明置顶窗口每帧都要提交一次合成，
+  // 对 DWM/桌面合成压力大，而跟随手感在 60fps 已无感知差异 → 统一按 60fps 渲染
+  // （120Hz 屏隔帧画；语音声波、拖尾同样受益）。
+  const FRAME_MS = 1000 / 60;
+  let lastPaint = 0;
   function loop(now) {
+    requestAnimationFrame(loop);
+    if (document.hidden) return;                 // 窗口不可见时不做任何绘制
+    if (now - lastPaint < FRAME_MS - 1) return;  // 60fps 上限
+    lastPaint = now;
     update(now);
     draw();
     drawWave(now);
-    requestAnimationFrame(loop);
   }
-
-  // 初始 ball 态：挂 iOS 液态玻璃磨砂 + 截一次屏供实层（setShape 初始不触发；
-  // 放尾部避开 let 声明的 TDZ）
-  setGlassFrost('ball');
-  refreshBackdrop();
 
   if (api) api.ready();
   requestAnimationFrame(loop);

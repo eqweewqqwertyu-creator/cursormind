@@ -18,8 +18,6 @@
   let dragging = false;
   let dragOffset = null; // 拖动起点鼠标相对窗口的固定偏移
 
-  const COLORS = ['c0', 'c1', 'c2', 'c3', 'c4'];
-
   // ================= 渲染 =================
   function fmtTime(ts) {
     const d = new Date(ts);
@@ -37,13 +35,21 @@
     const pending = tasks.filter((t) => !t.done).sort((a, b) => (a.remindAt || Infinity) - (b.remindAt || Infinity));
     const done = tasks.filter((t) => t.done);
     list.innerHTML = '';
+    if (tasks.length === 0) {
+      const empty = document.createElement('div');
+      empty.className = 'empty';
+      empty.innerHTML = '<div class="empty-dot"></div><div class="empty-title">还没有待办</div><div class="empty-hint">在下面写一条，灵标会替你记住</div>';
+      list.appendChild(empty);
+      addBtn.disabled = false;
+      return;
+    }
     for (const t of [...pending, ...done]) list.appendChild(noteEl(t));
     addBtn.disabled = false;
   }
 
   function noteEl(t) {
     const el = document.createElement('div');
-    el.className = 'note ' + (t.done ? 'done ' : '') + (COLORS[(t.createdAt || 0) % COLORS.length] || 'c0');
+    el.className = 'note' + (t.done ? ' done' : '');
 
     const txt = document.createElement('div');
     txt.className = 'txt';
@@ -52,9 +58,12 @@
     const meta = document.createElement('div');
     meta.className = 'meta';
     if (t.remindAt) {
+      const dot = document.createElement('span');
+      dot.className = 'dot';
       const clock = document.createElement('span');
       clock.className = 'clock';
-      clock.textContent = '⏰ ' + fmtTime(t.remindAt);
+      clock.textContent = fmtTime(t.remindAt);
+      meta.appendChild(dot);
       meta.appendChild(clock);
     } else {
       meta.textContent = '无提醒';
@@ -63,7 +72,7 @@
     const doneBtn = document.createElement('button');
     doneBtn.className = 'done-btn';
     doneBtn.title = t.done ? '取消完成' : '标记完成';
-    doneBtn.textContent = '✓';
+    doneBtn.innerHTML = '<svg viewBox="0 0 16 16"><path d="M3.2 8.4 6.4 11.6 12.8 4.8"/></svg>';
     doneBtn.addEventListener('click', () => {
       t.done = !t.done;
       save();
@@ -72,7 +81,7 @@
     const del = document.createElement('button');
     del.className = 'del';
     del.title = '删除';
-    del.textContent = '×';
+    del.innerHTML = '<svg viewBox="0 0 16 16"><line x1="4" y1="4" x2="12" y2="12"/><line x1="12" y1="4" x2="4" y2="12"/></svg>';
     del.addEventListener('click', () => {
       tasks = tasks.filter((x) => x.id !== t.id);
       save();

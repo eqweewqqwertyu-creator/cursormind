@@ -4,7 +4,8 @@
   "description": "灵标（CursorMind）—— 有意识的光标，会指路的精灵",
   "main": "dist/main/index.js",
   "scripts": {
-    "build": "tsc",
+    "build:helper": "node scripts/build-helper.js",
+    "build": "npm run build:helper && tsc",
     "start": "npm run build && electron .",
     "dev": "electron ."
   },

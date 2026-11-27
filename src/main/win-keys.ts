@@ -22,6 +22,11 @@ export function isTildeDown(): boolean {
   return (GetAsyncKeyState(0xc0) & 0x8000) !== 0;
 }
 
+/** 诊断用：~ 键的原始异步键态（0=没按） */
+export function tildeRawState(): number {
+  return GetAsyncKeyState(0xc0);
+}
+
 const KEYEVENTF_KEYUP = 0x0002;
 const VK_CONTROL = 0x11;
 const VK_C = 0x43;

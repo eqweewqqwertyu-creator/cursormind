@@ -25,3 +25,15 @@ Thumbs.db
 /glass-*.png
 /spark-*.png
 /ride-*.png
+/cursor-*.png
+/liuguang-*.png
+
+# 本机快捷方式（每人路径不同，不入库）
+/*.lnk
+
+# 浏览器/测试工具缓存
+/.playwright-mcp/
+
+# 用户安装的技能与大型工具包（仓库自带技能已单独跟踪）
+/skills/
+/tools/

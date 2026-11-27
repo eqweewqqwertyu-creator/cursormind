@@ -1,0 +1,53 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <title>灵标灵动岛</title>
+  <link rel="stylesheet" href="./theme.css" />
+  <link rel="stylesheet" href="./island.css" />
+</head>
+<body>
+  <div id="island" data-shape="idle" data-state="idle">
+    <div id="pill" class="pill" role="button" tabindex="0" aria-expanded="false" aria-label="灵标灵动岛">
+      <svg class="star" viewBox="0 0 52 52" aria-hidden="true">
+        <path d="M23.554 41.2204C24.92 44.3354 25.603 47.6638 25.603 51.2055C25.603 47.6638 26.264 44.3354 27.587 41.2204C28.952 38.1054 30.787 35.3958 33.091 33.0916C35.396 30.7873 38.105 28.9738 41.22 27.651C44.335 26.2855 47.664 25.6028 51.205 25.6028C47.664 25.6028 44.335 24.9414 41.22 23.6185C38.105 22.2531 35.396 20.4182 33.091 18.114C30.787 15.8097 28.952 13.1001 27.587 9.98507C26.264 6.87007 25.603 3.54171 25.603 0C25.603 3.54171 24.92 6.87007 23.554 9.98507C22.232 13.1001 20.418 15.8097 18.114 18.114C15.81 20.4182 13.1 22.2531 9.985 23.6185C6.87 24.9414 3.542 25.6028 0 25.6028C3.542 25.6028 6.87 26.2855 9.985 27.651C13.1 28.9738 15.81 30.7873 18.114 33.0916C20.418 35.3958 22.232 38.1054 23.554 41.2204Z" fill="currentColor" />
+      </svg>
+      <span id="pillText" class="pill-text">灵标</span>
+      <span id="pillCount" class="pill-count" hidden>0</span>
+      <span id="wave" class="wave" aria-hidden="true"><i></i><i></i><i></i><i></i></span>
+      <span id="pillDot" class="pill-dot" aria-hidden="true"></span>
+      <span class="chevron" aria-hidden="true">
+        <svg viewBox="0 0 24 24"><path d="M6 9l6 6 6-6"/></svg>
+      </span>
+    </div>
+
+    <section id="panel" class="panel" inert>
+      <header class="panel-head">
+        <div class="head-main">
+          <span id="stateDot" class="state-dot"></span>
+          <span id="headTitle" class="head-title">后台任务</span>
+          <span id="headCount" class="head-count"></span>
+        </div>
+        <div class="head-actions">
+          <button id="btnCollapse" class="icon-btn" type="button" title="收起">
+            <svg viewBox="0 0 24 24"><path d="M6 9l6 6 6-6"/></svg>
+          </button>
+          <button id="btnHide" class="icon-btn" type="button" title="隐藏灵动岛">
+            <svg viewBox="0 0 24 24"><path d="M5 5l14 14"/><path d="M9.5 9.5A3 3 0 0 0 12 15c1.2 0 2.3-.7 2.8-1.8"/><path d="M4 12s3-5 8-5c1 0 1.9.2 2.7.6"/><path d="M20 12s-3 5-8 5c-1 0-1.9-.2-2.7-.6"/></svg>
+          </button>
+        </div>
+      </header>
+
+      <div id="taskList" class="task-list"></div>
+
+      <footer class="panel-foot">
+        <button id="btnAsk" class="btn primary" type="button">问灵标</button>
+        <button id="btnClear" class="btn" type="button">清除已结束</button>
+        <span class="foot-hint">点岛外或 Esc 收起</span>
+      </footer>
+    </section>
+  </div>
+
+  <script src="./island.js"></script>
+</body>
+</html>
