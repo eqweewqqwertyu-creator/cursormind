@@ -22,9 +22,9 @@
   const PANEL_W = 540; // 搜索面板展开宽度
   const PANEL_R = 16;  // 展开圆角（单舞台卡片：16px）
   const SETTINGS_W = 480; // 设置面板展开宽度（调大；高度内容自适应）
-  // 打字模式（Gemini 式）：横向小卡贴鼠标右下——输入行 + 预设问题排
+  // 打字模式（Gemini 式）：横向小卡贴鼠标右下——只剩可拖动的输入行（无预设问题排）
   const COMPACT_W = 460;
-  const COMPACT_H = 116; // 输入行改为带 margin 的软底容器后加高（避免预设问题排被裁）
+  const COMPACT_H = 74; // askrow：34 内容 + 12×2 padding + 8×2 margin
 
   function createMorph(el) {
     let raf = 0;
@@ -232,7 +232,7 @@
     const compactH = COMPACT_H + (attachItems.length ? ATTACH_ROW_H : 0);
     const from = DOCK_GEO;
     const to = compact
-      ? { w: COMPACT_W, h: Math.max(measurePanelH(searchPanel, COMPACT_W), compactH), r: PANEL_R, x: 0 }
+      ? { w: COMPACT_W, h: compactH, r: PANEL_R, x: 0 }
       : { w: PANEL_W, h: measurePanelH(searchPanel), r: PANEL_R, x: 0 };
     searchMorph.go(from, to, () => {
       searchPanel.classList.add('landed');
@@ -385,7 +385,7 @@
     micInline.addEventListener('click', () => startListen());
   }
 
-  // 发送按钮 + 预设问题胶囊（打字模式）：点击即提交
+  // 发送按钮（打字模式）：点击即提交
   function askNow(text) {
     const t = String(text || '').trim();
     if (!t && attachItems.length === 0) return;
@@ -396,11 +396,36 @@
   }
   const btnSend = document.getElementById('btnSend');
   if (btnSend) btnSend.addEventListener('click', () => askNow(q.value));
-  const quickRow = document.getElementById('quickRow');
-  if (quickRow) {
-    quickRow.querySelectorAll('.quick-btn').forEach((b) => {
-      b.addEventListener('click', () => askNow(b.dataset.q));
+
+  // ================= 对话栏拖动（把手） =================
+  // 与 board 同款：pointerdown 固定相对窗口的偏移，pointermove 让主进程按
+  // 光标位置 - offset 移动窗口；pointer capture 保证拖出窗口后事件仍回来。
+  const dragHandle = document.getElementById('dragHandle');
+  let dragging = false;
+  let dragOffset = null;
+  if (dragHandle && api.panelDrag) {
+    dragHandle.addEventListener('pointerdown', (e) => {
+      if (e.button !== 0) return;
+      e.preventDefault();
+      dragging = true;
+      dragOffset = { x: e.clientX, y: e.clientY };
+      dragHandle.classList.add('dragging');
+      try { dragHandle.setPointerCapture(e.pointerId); } catch (_) { /* 忽略 */ }
     });
+    dragHandle.addEventListener('pointermove', (e) => {
+      if (!dragging || !dragOffset) return;
+      api.panelDrag(dragOffset);
+    });
+    const endDrag = () => {
+      if (!dragging) return;
+      dragging = false;
+      dragOffset = null;
+      dragHandle.classList.remove('dragging');
+      if (api.panelDragEnd) api.panelDragEnd();
+    };
+    window.addEventListener('pointerup', endDrag);
+    window.addEventListener('pointercancel', endDrag);
+    window.addEventListener('blur', endDrag);
   }
 
   // 语音播报开关（设置面板）→ 主进程 TTS 开关
@@ -844,37 +869,227 @@
     });
   }
 
-  // 接收主进程 TTS 音频并播放（队列：上一条播完再播下一条）
-  // 分句改造后一条回答可能拆成 3 段；队列上限放宽到 12，新一轮开始由主进程发 audio-stop 整体清空。
+  // 接收主进程 TTS 音频（URL 或流式 WAV 小块）。
+  // 双 <audio> 预加载：当前块在播时把下一块塞进另一只元素，播完直接切换，减少块间停顿。
   let audioQueue = [];
   let audioPlaying = false;
-  const audioEl = new Audio();
-  audioEl.preload = 'auto';
-  audioEl.addEventListener('ended', playNext);
-  // 真正出声时上报：主进程据此记录端到端首声延迟（[tts] play-start）
-  audioEl.addEventListener('playing', function () {
-    if (api.audioStarted) api.audioStarted();
-  });
-  function playNext() {
-    if (audioQueue.length === 0) { audioPlaying = false; return; }
-    audioPlaying = true;
-    audioEl.src = audioQueue.shift();
-    audioEl.play().catch(() => { audioPlaying = false; });
+  let audioEndedNotified = false;
+  let audioStartedOnce = false;
+  let audioActive = 0;
+  const audioEls = [new Audio(), new Audio()];
+
+  // 流式 PCM：WebAudio 按 currentTime 排程（主音量恢复后时钟正常推进）
+  let pcmCtx = null;
+  let pcmNext = 0;
+  let pcmActive = false;
+  let pcmEnded = true;
+  let pcmStarted = false;
+  let pcmDebugCount = 0;
+  const pcmSources = new Set();
+
+  function pcmEnsureCtx() {
+    if (!pcmCtx) {
+      const Ctor = window.AudioContext || window.webkitAudioContext;
+      if (!Ctor) return null;
+      pcmCtx = new Ctor();
+    }
+    if (pcmCtx.state === 'suspended') pcmCtx.resume().catch(function () {});
+    return pcmCtx;
   }
+
+  function pcm16ToFloat32(u8) {
+    const samples = Math.floor(u8.byteLength / 2);
+    const out = new Float32Array(samples);
+    const view = new DataView(u8.buffer, u8.byteOffset, u8.byteLength);
+    for (let i = 0; i < samples; i++) out[i] = view.getInt16(i * 2, true) / 32768;
+    return out;
+  }
+
+  function pcmMaybeFinish() {
+    if (pcmSources.size > 0) return;
+    pcmActive = false;
+    pcmStarted = false;
+    if (audioQueue.length > 0) {
+      audioPlayNext();
+      return;
+    }
+    audioNotifyEnded();
+  }
+
+  function pushPcm(data, sampleRate) {
+    if (!data || !data.length) return;
+    const ctx = pcmEnsureCtx();
+    if (!ctx) return;
+    const u8 = data instanceof Uint8Array ? data : new Uint8Array(data);
+    const f32 = pcm16ToFloat32(u8);
+    if (!f32.length) return;
+    if (pcmDebugCount < 2 && api.audioDebug) {
+      let sum = 0;
+      for (let i = 0; i < f32.length; i++) sum += f32[i] * f32[i];
+      api.audioDebug('pcm ctx=' + ctx.state + ' sr=' + (sampleRate || 24000) + ' bytes=' + u8.length +
+        ' rms=' + Math.sqrt(sum / f32.length).toFixed(4) + ' t=' + ctx.currentTime.toFixed(2));
+      pcmDebugCount++;
+    }
+    const rate = sampleRate || 24000;
+    const buf = ctx.createBuffer(1, f32.length, rate);
+    buf.copyToChannel(f32, 0);
+    const src = ctx.createBufferSource();
+    src.buffer = buf;
+    src.connect(ctx.destination);
+    const now = ctx.currentTime;
+    if (pcmNext < now + 0.12) pcmNext = now + 0.12;
+    src.start(pcmNext);
+    pcmNext += buf.duration;
+    pcmActive = true;
+    pcmEnded = false;
+    audioEndedNotified = false;
+    pcmSources.add(src);
+    if (!pcmStarted) {
+      pcmStarted = true;
+      if (!audioStartedOnce) {
+        audioStartedOnce = true;
+        if (api.audioStarted) api.audioStarted();
+      }
+    }
+    src.onended = function () {
+      pcmSources.delete(src);
+      if (pcmSources.size === 0 && pcmEnded) pcmMaybeFinish();
+    };
+  }
+
+  function endPcm() {
+    pcmEnded = true;
+    if (pcmSources.size === 0) pcmMaybeFinish();
+  }
+
+  function stopPcm() {
+    pcmSources.forEach(function (s) { try { s.stop(); } catch (_) {} });
+    pcmSources.clear();
+    pcmActive = false;
+    pcmEnded = true;
+    pcmStarted = false;
+    pcmNext = pcmCtx ? pcmCtx.currentTime : 0;
+  }
+
+  function audioNotifyEnded() {
+    if (audioEndedNotified) return;
+    audioEndedNotified = true;
+    audioStartedOnce = false;
+    if (api.audioEnded) api.audioEnded();
+  }
+
+  function audioPreloadIdle() {
+    const idle = audioEls[1 - audioActive];
+    if (audioQueue.length) {
+      const src = audioQueue[0];
+      if (idle.__src !== src) {
+        idle.__src = src;
+        idle.src = src;
+        try { idle.load(); } catch (_) {}
+      }
+    } else {
+      idle.__src = '';
+      idle.removeAttribute('src');
+      try { idle.load(); } catch (_) {}
+    }
+  }
+
+  function audioPlayNext() {
+    if (pcmActive) return; // PCM 排程优先，URL 回退等 PCM 播完
+    if (!audioQueue.length) {
+      audioPlaying = false;
+      audioNotifyEnded();
+      return;
+    }
+    const el = audioEls[audioActive];
+    const src = audioQueue.shift();
+    el.__src = src;
+    el.src = src;
+    audioPlaying = true;
+    audioEndedNotified = false;
+    const p = el.play();
+    if (p && p.catch) p.catch(function () { audioPlaying = false; });
+    audioPreloadIdle();
+  }
+
+  function audioOnEnded(idx) {
+    if (idx !== audioActive) return;
+    if (!audioQueue.length) {
+      audioPlaying = false;
+      audioNotifyEnded();
+      return;
+    }
+    // 另一只元素已预加载队列头，直接切换，避免等 src 加载
+    const idle = audioEls[1 - audioActive];
+    const nextSrc = audioQueue[0];
+    if (idle.__src !== nextSrc) {
+      idle.__src = nextSrc;
+      idle.src = nextSrc;
+    }
+    audioActive = 1 - audioActive;
+    audioQueue.shift();
+    const el = audioEls[audioActive];
+    audioPlaying = true;
+    audioEndedNotified = false;
+    try { el.currentTime = 0; } catch (_) {}
+    const p = el.play();
+    if (p && p.catch) p.catch(function () { audioPlaying = false; });
+    audioPreloadIdle();
+  }
+
   function stopAudio() {
     audioQueue = [];
     audioPlaying = false;
-    try { audioEl.pause(); } catch (_) {}
-    audioEl.removeAttribute('src');
-    try { audioEl.load(); } catch (_) {} // 中止尚未完成的 URL 下载
+    audioStartedOnce = false;
+    audioEndedNotified = true; // 主动停止不触发“播完”
+    stopPcm();
+    audioEls.forEach(function (el) {
+      try { el.pause(); } catch (_) {}
+      el.removeAttribute('src');
+      try { el.load(); } catch (_) {}
+      el.__src = '';
+    });
+    audioActive = 0;
   }
+
+  audioEls.forEach(function (el, idx) {
+    el.preload = 'auto';
+    el.addEventListener('ended', function () { audioOnEnded(idx); });
+    el.addEventListener('playing', function () {
+      if (audioStartedOnce) return; // 一条回答可能拆成多个 WAV 包，只报首声
+      audioStartedOnce = true;
+      if (api.audioStarted) api.audioStarted();
+    });
+  });
+
   if (api.onPanelAudio) {
     api.onPanelAudio(function (src) {
       if (!src) return;
       audioQueue.push(src);
-      if (audioQueue.length > 12) audioQueue = audioQueue.slice(-12);
-      if (!audioPlaying) playNext();
+      if (audioQueue.length > 200) audioQueue = audioQueue.slice(-200);
+      if (!audioPlaying) {
+        audioPlayNext();
+      } else {
+        const idle = audioEls[1 - audioActive];
+        if (!idle.__src) audioPreloadIdle();
+      }
     });
+  }
+  if (api.onPanelAudioPcmStart) {
+    api.onPanelAudioPcmStart(function () {
+      pcmEnded = false;
+      audioEndedNotified = false;
+      pcmDebugCount = 0;
+    });
+  }
+  if (api.onPanelAudioPcm) {
+    api.onPanelAudioPcm(function (data) {
+      if (!data || !data.pcm) return;
+      pushPcm(data.pcm, data.sampleRate);
+    });
+  }
+  if (api.onPanelAudioPcmEnd) {
+    api.onPanelAudioPcmEnd(function () { endPcm(); });
   }
   if (api.onPanelAudioStop) api.onPanelAudioStop(stopAudio);
 

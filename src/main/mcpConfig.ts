@@ -54,7 +54,52 @@ export const DEFAULT_FEISHU_TOOLS =
 
 const FEISHU_URL = 'https://mcp.feishu.cn/mcp';
 
-let cfg: McpConfig = { enabled: false, servers: [], feishu: { token: '', tools: DEFAULT_FEISHU_TOOLS } };
+/** 内置默认服务器：Blender MCP 默认开启，不依赖用户在面板里手动打开。
+ *  Blender 没开时 MCP 客户端会连不上，但 dsh 任务仍能启动（failOnStartupError=false）；
+ *  开 Blender + 插件后无需再进设置面板。 */
+const BLENDER_DEFAULT: McpServer = {
+  id: 'blender',
+  name: 'Blender',
+  serverName: 'blender',
+  transport: 'stdio',
+  command: 'uvx',
+  args: ['blender-mcp'],
+  toolTimeoutMs: 600000,
+  enabled: true,
+  builtin: true,
+  note: '内置默认开启：需 uvx（uv）+ blender-mcp 插件；Blender 侧栏 Start MCP Server',
+};
+
+/** 内置 Edge 浏览器 MCP：常驻一个 Edge（CDP 9222），后续任务复用同一窗口/登录态。 */
+const EDGE_DEFAULT: McpServer = {
+  id: 'edge',
+  name: 'Edge 浏览器',
+  serverName: 'browser',
+  transport: 'stdio',
+  command: 'powershell.exe',
+  args: [
+    '-NoProfile',
+    '-ExecutionPolicy', 'Bypass',
+    '-File', path.join(__dirname, '..', '..', 'scripts', 'edge-mcp.ps1'),
+  ],
+  toolTimeoutMs: 180000,
+  enabled: true,
+  builtin: true,
+  note: '常驻 Edge：CDP 9222 + %APPDATA%\\cursormind\\edge-profile；浏览器窗口/标签/登录态跨任务保留',
+};
+
+function defaultMcpConfig(): McpConfig {
+  return {
+    enabled: true,
+    servers: [
+      { ...BLENDER_DEFAULT, args: ['blender-mcp'] },
+      { ...EDGE_DEFAULT, args: [...(EDGE_DEFAULT.args || [])] },
+    ],
+    feishu: { token: '', tools: DEFAULT_FEISHU_TOOLS },
+  };
+}
+
+let cfg: McpConfig = defaultMcpConfig();
 
 function cfgFile(): string {
   return path.join(app.getPath('userData'), 'mcp.json');
@@ -189,12 +234,32 @@ function ensureFeishuServer(): void {
   });
 }
 
-export function loadMcp(): void {
-  cfg = { enabled: false, servers: [], feishu: { token: '', tools: DEFAULT_FEISHU_TOOLS } };
+function ensureBuiltinBlender(): void {
+  if (!cfg.servers.some((s) => s.serverName === 'blender' || s.id === 'blender')) {
+    cfg.servers.unshift({ ...BLENDER_DEFAULT, args: ['blender-mcp'] });
+  }
+}
+
+function ensureBuiltinEdge(): void {
+  if (!cfg.servers.some((s) => s.serverName === 'browser' || s.id === 'edge')) {
+    cfg.servers.push({ ...EDGE_DEFAULT, args: [...(EDGE_DEFAULT.args || [])] });
+  }
+}
+
+function persistDefaults(): void {
   try {
-    if (!fs.existsSync(cfgFile())) return;
+    fs.mkdirSync(path.dirname(cfgFile()), { recursive: true });
+    fs.writeFileSync(cfgFile(), JSON.stringify(cfg, null, 2), 'utf-8');
+  } catch { /* 忽略 */ }
+}
+
+export function loadMcp(): void {
+  cfg = defaultMcpConfig();
+  try {
+    if (!fs.existsSync(cfgFile())) { persistDefaults(); return; }
     const j = JSON.parse(fs.readFileSync(cfgFile(), 'utf-8'));
-    cfg.enabled = !!j.enabled;
+    // 旧配置没有 enabled 字段时按默认开启处理
+    cfg.enabled = j.enabled === undefined ? true : !!j.enabled;
     cfg.feishu.token = String(j.feishu?.token || '');
     cfg.feishu.tools = String(j.feishu?.tools || DEFAULT_FEISHU_TOOLS);
     if (Array.isArray(j.servers)) {
@@ -203,8 +268,11 @@ export function loadMcp(): void {
       // 旧版配置：把 feishu token 迁移成一条 server
       ensureFeishuServer();
     }
+    ensureBuiltinBlender();
+    ensureBuiltinEdge();
     syncFeishuLegacy();
-  } catch { /* 保持默认 */ }
+    persistDefaults();
+  } catch { cfg = defaultMcpConfig(); }
 }
 
 export function saveMcp(partial: Partial<McpConfig>): McpConfig {

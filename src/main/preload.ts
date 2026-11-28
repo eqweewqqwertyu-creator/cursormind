@@ -107,6 +107,18 @@ contextBridge.exposeInMainWorld('cursormind', {
   onPanelAudio(cb: (src: string) => void): void {
     ipcRenderer.on('panel:audio', (_e, src) => cb(src));
   },
+  /** 流式 PCM 开始（新一轮 TTS 的起始标记） */
+  onPanelAudioPcmStart(cb: (data: { id: string; sampleRate: number }) => void): void {
+    ipcRenderer.on('panel:audio-pcm-start', (_e, data) => cb(data));
+  },
+  /** 流式 PCM 音频块（PCM16LE 单声道） */
+  onPanelAudioPcm(cb: (data: { id: string; pcm: Uint8Array; sampleRate: number }) => void): void {
+    ipcRenderer.on('panel:audio-pcm', (_e, data) => cb(data));
+  },
+  /** 流式 PCM 发送结束（播放队列排空后回 audioEnded） */
+  onPanelAudioPcmEnd(cb: (data: { id: string }) => void): void {
+    ipcRenderer.on('panel:audio-pcm-end', (_e, data) => cb(data));
+  },
   /** 立即停止当前语音并清空队列（新一轮提问 / Ctrl+Alt+N / Esc） */
   onPanelAudioStop(cb: () => void): void {
     ipcRenderer.on('panel:audio-stop', () => cb());
@@ -115,6 +127,14 @@ contextBridge.exposeInMainWorld('cursormind', {
   audioStarted(): void {
     ipcRenderer.send('panel:audio-started');
   },
+  /** 音频队列播完：主进程复位“正在播报”状态 */
+  audioEnded(): void {
+    ipcRenderer.send('panel:audio-ended');
+  },
+  /** 音频诊断（WebAudio 状态 / PCM 能量），写主进程日志 */
+  audioDebug(msg: string): void {
+    ipcRenderer.send('panel:audio-debug', msg);
+  },
   /** 透明区域穿透切换（旧通道；新逻辑由主进程按光标位置判定） */
   setIgnore(v: boolean): void {
     ipcRenderer.send('panel:set-ignore', v);
@@ -122,6 +142,13 @@ contextBridge.exposeInMainWorld('cursormind', {
   /** 上报当前可见卡片矩形（窗口内坐标），主进程据此决定接收点击还是穿透 */
   setHitRects(rects: Array<{ x: number; y: number; width: number; height: number }>): void {
     ipcRenderer.send('panel:hit-rects', rects);
+  },
+  /** 拖动对话栏：offset 是 pointerdown 时鼠标相对窗口内容的偏移 */
+  panelDrag(offset: { x: number; y: number }): void {
+    ipcRenderer.send('panel:drag', offset);
+  },
+  panelDragEnd(): void {
+    ipcRenderer.send('panel:drag-end');
   },
 
   // —— 文字操作卡片 ——
@@ -236,6 +263,9 @@ contextBridge.exposeInMainWorld('cursormind', {
   },
   islandOpenPanel(): void {
     ipcRenderer.send('island:open-panel');
+  },
+  islandOpenSettings(): void {
+    ipcRenderer.send('island:open-settings');
   },
 
   // —— 后台任务条（多 Agent 作业小提示）——

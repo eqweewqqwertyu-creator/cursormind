@@ -1,8 +1,7 @@
 import { screen } from 'electron';
 import type { Rect } from '../shared/types';
 import { sendCommand } from './overlay';
-import { showReply } from './panel';
-import { speak } from './tts';
+import { speak, createVoiceStream, type VoiceStreamHandle } from './tts';
 import { captureScreen, cropShot } from './screenshot';
 import { setTrayBusy } from './tray';
 import { parsePointing } from './point-protocol';
@@ -18,15 +17,13 @@ function agentLog(msg: string): void {
   try { appendFileSync(logFile, '[agent] ' + msg + '\n'); } catch { /* 忽略 */ }
 }
 
-/** 长回答：指路/讲解类（reply=true）→ 面板完整呈现（不截断）+ 短气泡；
- *  纯问答（reply=false）→ 不弹面板，气泡承载更多字（防对话框与字幕同屏双 UI）。语音朗读全文。 */
-export function finalAnswer(text: string, opts?: { reply?: boolean }): void {
+/** 指路/讲解回答：默认只出精灵气泡 + 语音，不弹提问面板（面板只在用户召唤时出现）。
+ *  气泡承载 160 字，语音朗读全文；避免底部输入对话框与指路气泡同屏。 */
+export function finalAnswer(text: string, opts?: { spoken?: boolean }): void {
   const t = (text || '').trim();
   if (!t) return;
-  const inPanel = !opts || opts.reply !== false;
-  if (inPanel) showReply(t);
-  speak(t);
-  sendCommand({ type: 'bubble', text: truncate(t, inPanel ? 60 : 160) });
+  if (!opts?.spoken) speak(t); // LLM token 流已经边生成边播时不再重复合成
+  sendCommand({ type: 'bubble', text: truncate(t, 160) });
 }
 
 interface ToolDef {
@@ -96,12 +93,15 @@ export class Agent {
   private currentShot: Awaited<ReturnType<typeof captureScreen>> = null;
   /** 本轮是否真的调用过 locate（区分“纯问答”与“引导”） */
   private didLocate = false;
+  /** 最近一次指路（flyTo/flyToPosition）的时间：Esc 停语音时据此保留指路环 */
+  private lastGuideAt = 0;
 
   constructor(locator: VlmLocator) {
     this.locator = locator;
     this.apiKey = process.env.DEEPSEEK_API_KEY || '';
     this.baseUrl = process.env.DEEPSEEK_API_BASE || 'https://api.deepseek.com';
-    this.model = process.env.DEEPSEEK_MODEL || 'deepseek-flash';
+    // 视觉教学主脑可单独选模型：deepseek-flash 首 token 明显快于 vision-exp，且支持图像
+    this.model = process.env.CURSORMIND_AGENT_MODEL || process.env.DEEPSEEK_MODEL || 'deepseek-flash';
     this.tools = buildTools();
   }
 
@@ -114,6 +114,21 @@ export class Agent {
     this.generation++; // 使旧循环失效
     this.currentShot = null;
     this.didLocate = false;
+    this.lastGuideAt = 0;
+  }
+
+  /** 最近是否有仍然可见的指路目标（Esc 退场判断用） */
+  hasActiveGuide(maxAgeMs = 60_000): boolean {
+    return this.lastGuideAt > 0 && Date.now() - this.lastGuideAt < maxAgeMs;
+  }
+
+  private markGuide(): void {
+    this.lastGuideAt = Date.now();
+  }
+
+  /** 作废在途 ReAct 循环，但保留对话历史（新问题/新路由接管时用） */
+  abortInFlight(): void {
+    this.generation++;
   }
 
   /** 引导循环中（连续引导会话进行时） */
@@ -174,6 +189,7 @@ export class Agent {
           if (rect) {
             const answer = formatDesktopAnswer(hit.label, intent.target);
             sendCommand({ type: 'flyTo', rect, bubble: truncate(hit.label, 30) });
+            this.markGuide();
             finalAnswer(answer);
             this.seedLocateStep(question, intent.target, rect, hit.label, answer);
             agentLog('快路径桌面命中 "' + intent.target + '" → ' + hit.label +
@@ -221,6 +237,7 @@ export class Agent {
         bubble: truncate(label + '在这片', 30),
       });
     }
+    this.markGuide();
     let answer = (q.hint || `这是「${label}」，点它即可。`).trim();
     if (!/Ctrl\+Alt\+N/i.test(answer)) answer += ' 完成后按 Ctrl+Alt+N 继续。';
     finalAnswer(answer);
@@ -276,21 +293,69 @@ export class Agent {
       };
     }
 
+    const useStream = process.env.CURSORMIND_LLM_STREAM !== '0';
     for (let step = 0; step < 8; step++) {
       const tChat = Date.now();
-      const resp = await this.chat();
+      // 用 holder 而不是局部变量：voice 在 chatStream 的回调里创建，TS 不会把回调赋值算进流分析
+      const voiceRef: { current: VoiceStreamHandle | null } = { current: null };
+      const stopVoice = (): void => {
+        if (voiceRef.current) {
+          voiceRef.current.abort();
+          voiceRef.current = null;
+        }
+      };
+      let voiceBlocked = false;
+      let resp: ChatResponse | null;
+      if (useStream) {
+        resp = await this.chatStream(
+          (delta) => {
+            if (voiceBlocked) return;
+            if (!voiceRef.current) voiceRef.current = createVoiceStream();
+            if (voiceRef.current) voiceRef.current.push(delta);
+          },
+          () => {
+            // 模型转向工具调用：已经流出的文字可能是过程叙述，立即停播并丢弃
+            voiceBlocked = true;
+            stopVoice();
+          }
+        );
+      } else {
+        resp = await this.chat();
+      }
       const chatMs = Date.now() - tChat;
-      if (cancelled()) return; // 检查点：API 响应之后
-      if (!resp) { agentLog('模型调用失败 step=' + step); return; }
+      if (cancelled()) {
+        stopVoice();
+        return; // 检查点：API 响应之后
+      }
+      if (!resp) {
+        stopVoice();
+        agentLog('模型调用失败 step=' + step);
+        return;
+      }
       const msg = resp.choices?.[0]?.message;
-      if (!msg) return;
-      agentLog('模型 ' + this.model + ' step=' + step + ' ' + chatMs + 'ms tools=' + (msg.tool_calls ? msg.tool_calls.length : 0));
+      if (!msg) {
+        stopVoice();
+        return;
+      }
+      agentLog('模型 ' + this.model + ' step=' + step + ' ' + chatMs + 'ms stream=' + useStream +
+        ' tools=' + (msg.tool_calls ? msg.tool_calls.length : 0));
 
       let contentStr = '';
       if (typeof msg.content === 'string') contentStr = msg.content;
 
       const toolCalls = msg.tool_calls || [];
       if (toolCalls.length > 0) {
+        stopVoice();
+        // answer 工具是终止型：本轮工具执行完就直接收尾，避免下一轮 content 再播一遍
+        const answerCall = toolCalls.find((tc) => tc.function.name === 'answer');
+        let answerText = '';
+        if (answerCall) {
+          try {
+            answerText = String((JSON.parse(answerCall.function.arguments || '{}') as { text?: string }).text || '');
+          } catch {
+            answerText = '';
+          }
+        }
         // 历史防污染：入历史的文本剥离 POINT 标签；只保留必要字段（剥 reasoning_content 等，
         // API 返回的附加字段回传可能导致 400）
         this.history.push({
@@ -307,13 +372,30 @@ export class Agent {
           if (cancelled()) return; // 检查点：工具执行之后
           this.history.push({ role: 'tool', tool_call_id: tc.id, content: result });
         }
+        if (answerCall && answerText) {
+          this.applyFinal(answerText);
+          return;
+        }
         continue;
       }
 
       // 无工具调用 → 最终回答（再检查一次：回答返回途中可能已被新轮次取消）
-      if (cancelled()) return;
+      if (cancelled()) {
+        stopVoice();
+        return;
+      }
       if (contentStr) {
-        this.applyFinal(contentStr);
+        const voice = voiceRef.current;
+        if (voice) {
+          voice.end();
+          voiceRef.current = null;
+          this.applyFinal(contentStr, { spoken: true });
+        } else {
+          this.applyFinal(contentStr);
+        }
+      } else if (voiceRef.current) {
+        voiceRef.current.end();
+        voiceRef.current = null;
       }
       return;
     }
@@ -322,7 +404,7 @@ export class Agent {
   }
 
   /** 最终回答处理：locate 已指路则只补充话术；否则解析 POINT 粗指路兜底 */
-  private applyFinal(text: string): void {
+  private applyFinal(text: string, opts?: { spoken?: boolean }): void {
     agentLog('最终回答: ' + text.replace(/\s+/g, ' ').slice(0, 60));
     const parsed = parsePointing(text);
 
@@ -344,9 +426,10 @@ export class Agent {
         position: { x: Math.round(p.x), y: Math.round(p.y) },
         bubble: truncate(`${label}大概在这`, 30),
       });
+      this.markGuide();
     }
 
-    finalAnswer(parsed.spokenText, { reply: this.didLocate }); // 指路成功 → 面板讲解；纯问答 → 只字幕
+    finalAnswer(parsed.spokenText, opts); // 指路/问答都只出精灵气泡 + 语音，不弹面板
     // 历史存剥离标签后的文本（防污染）；若上一轮以 tool 结束，必须补一条 assistant，
     // 否则 nextStep 看不到上一轮最终话术（旧逻辑只改已有 assistant，locate 后最后是 tool → 丢失）。
     const last = this.history[this.history.length - 1];
@@ -433,6 +516,103 @@ export class Agent {
     }
   }
 
+  /** 流式 chat：只把 content 增量交给 onDelta；一旦出现 tool_calls 立刻通知 onToolCall 停播。 */
+  private async chatStream(
+    onDelta: (delta: string) => void,
+    onToolCall: () => void
+  ): Promise<ChatResponse | null> {
+    let gotDelta = false;
+    try {
+      const resp = await fetch(`${this.baseUrl}/chat/completions`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${this.apiKey}`,
+        },
+        body: JSON.stringify({
+          model: this.model,
+          messages: [{ role: 'system', content: SYSTEM_PROMPT }, ...this.history],
+          tools: this.tools,
+          tool_choice: 'auto',
+          temperature: 0.2,
+          stream: true,
+        }),
+      });
+      if (!resp.ok) {
+        const body = await resp.text().catch(() => '');
+        agentLog('stream HTTP ' + resp.status + ': ' + truncate(body, 300));
+        sendCommand({ type: 'bubble', text: '模型调用失败（' + resp.status + '）' });
+        return null;
+      }
+      const reader = resp.body?.getReader();
+      if (!reader) return this.chat();
+
+      const dec = new TextDecoder();
+      let raw = '';
+      let content = '';
+      let toolStarted = false;
+      const tools = new Map<number, ToolCall>();
+
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        raw += dec.decode(value, { stream: true });
+        const lines = raw.split('\n');
+        raw = lines.pop() || '';
+        for (const line of lines) {
+          const s = line.trim();
+          if (!s.startsWith('data:')) continue;
+          const payload = s.slice(5).trim();
+          if (!payload || payload === '[DONE]') continue;
+          let j: { choices?: Array<{ delta?: { content?: string; tool_calls?: Array<{ index?: number; id?: string; function?: { name?: string; arguments?: string } }> } }> };
+          try { j = JSON.parse(payload); } catch { continue; }
+          const delta = j.choices?.[0]?.delta;
+          if (!delta) continue;
+          if (typeof delta.content === 'string' && delta.content) {
+            gotDelta = true;
+            content += delta.content;
+            onDelta(delta.content);
+          }
+          if (Array.isArray(delta.tool_calls)) {
+            if (!toolStarted) {
+              toolStarted = true;
+              onToolCall();
+            }
+            for (const tc of delta.tool_calls) {
+              const idx = Number.isFinite(tc.index) ? Number(tc.index) : 0;
+              let cur = tools.get(idx);
+              if (!cur) {
+                cur = { id: '', type: 'function', function: { name: '', arguments: '' } };
+                tools.set(idx, cur);
+              }
+              if (tc.id && !cur.id) cur.id = String(tc.id);
+              const fn = tc.function || {};
+              if (fn.name) {
+                const name = String(fn.name);
+                if (!cur.function.name) cur.function.name = name;
+                else if (!cur.function.name.endsWith(name)) cur.function.name += name;
+              }
+              if (fn.arguments) cur.function.arguments += String(fn.arguments);
+            }
+          }
+        }
+      }
+
+      const msg: ChatMessage = { role: 'assistant', content: content || null };
+      const calls = [...tools.values()].filter((tc) => !!tc.function.name);
+      if (calls.length) msg.tool_calls = calls;
+      return { choices: [{ message: msg }] };
+    } catch (e) {
+      agentLog('stream error: ' + String(e).slice(0, 160));
+      if (!gotDelta) {
+        agentLog('stream failed before first delta → fallback chat()');
+        return this.chat();
+      }
+      sendCommand({ type: 'bubble', text: '模型连接中断' });
+      return null;
+    }
+  }
+
   private async executeTool(name: string, argsStr: string, cancelled: () => boolean): Promise<string> {
     let args: Record<string, unknown> = {};
     try {
@@ -446,8 +626,8 @@ export class Agent {
           return await this.toolLocate(String(args.target || ''), cancelled);
         case 'answer':
           if (cancelled()) return 'CANCELLED';
-          finalAnswer(String(args.text || ''), { reply: false }); // answer 工具 = 不指路场景：只走字幕
-          return 'ok';
+          // 这里只回执；真正的播报由 runLoop 在工具轮结束时统一做一次
+          return 'ANSWERED: ' + String(args.text || '').slice(0, 300);
         default:
           return '未知工具: ' + name;
       }
@@ -480,6 +660,7 @@ export class Agent {
         bubble: truncate(`${label || target}在这片`, 30),
       });
     }
+    this.markGuide();
     return `FOUND: 已定位 "${label || target}"，bbox=${Math.round(rect.x)},${Math.round(rect.y)},${Math.round(rect.width)}x${Math.round(rect.height)}。精灵已圈住它，你的回答只需说明这是什么、下一步怎么操作。`;
   }
 }

@@ -50,15 +50,15 @@ QWEN_API_KEY=sk-...            # https://bailian.console.aliyun.com
 
 1. 按 `~` 单击进入语音态（或长按 `~` 打开打字小卡；两种输入态都支持）；
 2. **不按任何键，拖着鼠标在屏幕上画一个圈**（圈住想问的东西）——全程只有蓝色拖尾，没有橙圈、没有「圈好了」；
-   > `~` 是**轻点**（<0.45 秒松开）= 语音胶囊；**按住** >0.45 秒 = 打字卡。不要按住等语音，按住会被判成长按。
+   > `~` 是**轻点**（<0.45 秒松开）= 语音小图标（星芒原位变竖条音频可视化）；**按住** >0.45 秒 = 打字卡。不要按住等语音，按住会被判成长按。
    > **快速双击 `~`** = 继续下一步（等价 `Ctrl+Alt+N`），只在**已有引导会话**时有效；重启后需先提一个问题建立引导。
 3. 停住不动约 0.6 秒自动收笔，圈住区域**立刻变成图片附件**：
    - 打字卡：缩略图出现在输入行上方，右上角 X 可删，最多 4 张；左侧 `+` 可打开本地文件选择器添加图片；
-   - 语音态：缩略图浮在语音胶囊上方（只展示、不可点），长按 `~` 切到打字卡即可逐张删除；
+   - 语音态：圈选图片叠成一摞照片，浮在语音小图标上方（只展示、不可点），长按 `~` 切到打字卡即可逐张删除；
 4. 直接提问「这个是什么」「这两张有什么区别」（说话或打字）→ 灵标把**文字问题 + 所有附件图片**一起发给多模态模型，
    回答经面板 + 语音 + 气泡反馈。提交成功后附件清空；失败保留可重试。
 
-**无 UI 入镜**：打字长按打开输入卡时，会在面板出现前预热一张全屏帧，收笔时直接从这张没有任何灵标 UI 的帧裁图；语音轻点**不预热**（避免吞掉双击窗口），收笔时实时截图并临时隐藏自己的 UI。两种方式裁出的缩略图都不会带蓝色拖尾、语音胶囊或输入卡。
+**无 UI 入镜**：打字长按打开输入卡时，会在面板出现前预热一张全屏帧，收笔时直接从这张没有任何灵标 UI 的帧裁图；语音轻点**不预热**（避免吞掉双击窗口），收笔时实时截图并临时隐藏自己的 UI。两种方式裁出的缩略图都不会带蓝色拖尾、语音小图标或输入卡。
 
 **手势识别**：只有同时满足「速度够 + 窗口内净转角够大（真的在绕圈）+ 圈够大」才记录为一次圈选；
 普通拖动、路过、直线甩动都不会被误判。参数在 `renderer.js` 的
@@ -75,6 +75,81 @@ QWEN_API_KEY=sk-...            # https://bailian.console.aliyun.com
 - **配置持久化**：`%APPDATA%\cursormind\mcp.json`，按钮「复制配置路径」可拿到实际路径排查；
 - **超时**：默认单次工具调用 120s、任务整体 180s；带 MCP 的任务整体放宽到 600s（`CURSORMIND_DSH_MCP_TIMEOUT_MS` 可调），单服务器可用 `toolTimeoutMs` 覆盖（Blender 模板给 600s）。
 
+### 意图分发（阶段 1：快路径 + 模型兜底，默认关闭）
+
+语音/打字不再只靠 `routeVoice` 的 if 链，而是：
+**TurnSpec 上下文快照 → 窄快路径 →（未命中）一次模型分发 → 单能力执行 / clarify 追问 / 旧链回退**。
+
+- 快路径：复制/删除/全选/撤销/重做、划选优化、明确的「X 个字」输入、纯粘贴、搜索粘贴、旧窄规则命中的后台任务、强教学问句直通视觉引擎；
+- 模型分发：一次 DeepSeek function call，从**本轮可用能力**里选一个并抽参数；有图、剪贴板为空、复合意图、低置信、缺参数都走 `clarify`，不赌动作；
+- 图文冲突：有图又要求「整理成文档」时先追问，不再被图片问答静默吞掉；
+- 回退：模型超时/HTTP/解析失败 → 旧规则链；`CURSORMIND_LLM_ROUTER=0` 完全回旧链。
+
+启用/灰度（`.env`）：
+
+```ini
+CURSORMIND_LLM_ROUTER=1       # 总开关（默认 0）
+CURSORMIND_ROUTER_SHADOW=1    # 影子：旧链照常执行，只记录模型判断
+CURSORMIND_ROUTER_TIMEOUT_MS=3200
+CURSORMIND_ROUTER_CONF=0.72
+```
+
+观测：
+
+- `.temp/router.jsonl`：每轮一条结构化决策（turn id、快路径、模型结果、旧链分支、是否回退、耗时），跨重启保留；
+- `.temp/hotkey.log`：一行 `[route] turn=... mode=... fast=... router=... exec=...`。
+
+评测（需先 `npm run build`）：
+
+```bash
+node scripts/router-eval.mjs --offline   # 快路径/参数，不调模型
+node scripts/router-eval.mjs --llm       # 真实分发（消耗少量额度）
+```
+
+真机自检：`CURSORMIND_ROUTER_TEST=1` 启动后，向 `.temp/router-ask.txt` 写一句话，当前现场会只判不执行，结果写 `.temp/router-last.json`。
+
+### 圈选表格编辑（Excel / WPS，默认可用）
+
+在 Excel/WPS 里**先选中要改的多单元格区域**（推荐），或直接圈选表格区域，然后说「把这一列单价乘以 1.1」「表头标红加粗」「保留两位小数」：
+
+- 走 `table_edit` 能力：读当前区域 → 模型生成修改计划 → 预览卡片显示实际 `address` 与改动 → 点「替换」才写入；
+- 只改用户要求的单元格/行列，写前备份、写后回读校验；**不自动保存**（保留用户的 Ctrl+S）；
+- 删除行列前会先在桌面 `灵标工作区` 落一份工作簿副本；`Ctrl+Z` 或「撤销」优先恢复表格修改的数值/公式；
+- 复用 `tools/office-kit` 的 `live_excel.py` 与 `scripts/table-com.ps1`；WPS 的 `RangeFromPoint` 坐标可能偏一格，所以「表格内已选区域」优先，圈选矩形只做兜底。
+
+需要时可用 `CURSORMIND_PYTHON` 指定 Python，`CURSORMIND_LIVE_EXCEL` / `CURSORMIND_TABLE_COM` 覆盖脚本路径。
+
+### 逐字语音流水线（流式 LLM + 流式 TTS，默认开启）
+
+回答不再等“整段生成 → 整段合成 → 下载 → 播放”，而是：
+
+```text
+LLM token 流 → 句子切分（首句 8–24 字）→ 每句 SSE 流式 TTS（PCM16）→ WebAudio 按时间轴排程
+```
+
+- **LLM 流**：Agent 的 chat 用 `stream:true` 读 delta；如果模型转向 `tool_calls`，立即停播已流出的过程文字。
+- **TTS 流**：百炼 `qwen3-tts-flash` + `X-DashScope-SSE: enable` + `response_format:"pcm"`，拿到的是 24k 单声道 PCM16。
+- **播放**：本机 Electron 的 WebAudio `AudioContext` 在隐藏/透明窗口里 `currentTime` 恒为 0（实测），所以实际播放走**面板的 `<audio>` 队列**：首块 0.32s 立即播，后续 PCM 合并成约 1.28s 的 WAV 包；面板用**双 `<audio>` 预加载**下一包，播完直接切换，减少块间停顿。URL/WAV 旧路径保留为流式失败回退。
+- WebAudio 播放器代码仍保留在面板/overlay 里，等换环境或 Chromium 修复后可重新启用。
+- **不念标签**：`[POINT:...]` 与完整代码块会从流式文本里剔除。
+
+实测（2026-11-28，本机）：
+
+- TTS SSE 首块 **250–390ms**；每块 15,360B ≈ 0.32s 音频；
+- Agent 真机：`vstream start` → `play-start` **+485ms**；
+- LLM 首 token：`deepseek-flash` 约 **0.6–1.1s**，`deepseek-v4-flash-vision-exp` 约 **0.9–1.3s**（冷启动偶发更慢）。
+- 因此把 Agent 主脑默认设为 `deepseek-flash`（支持图像），可用 `CURSORMIND_AGENT_MODEL` 覆盖。
+
+配置/回滚：
+
+```ini
+CURSORMIND_LLM_STREAM=1     # =0 关闭 LLM token 流
+CURSORMIND_TTS_STREAM=1     # =0 回滚整段 URL WAV
+CURSORMIND_AGENT_MODEL=deepseek-flash
+```
+
+自检：`CURSORMIND_TTS_TEST=1` 启动后自动说一句；`CURSORMIND_AGENT_STREAM_TEST=1` 自动问一句。日志看 `.temp/hotkey.log` 的 `[tts] stream first`、`vstream start/first/end`、`play-start`。
+
 ### 光标 UI 小样（实验，默认关闭）
 
 ```bash
@@ -85,7 +160,7 @@ CURSORMIND_CURSOR_UI=1 npm start
 ```
 
 - 系统标准箭头替换为蓝箭头（`SetSystemCursor`，零延迟；文本 I-beam/小手不变）；
-- `~` 单击进入语音：**不藏系统光标**，光标周围出现彩色辉光 + 散射粒子，大小/密度随麦克风音量变化；旧语音胶囊隐藏；
+- `~` 单击进入语音：**不藏系统光标**，光标周围出现彩色辉光 + 散射粒子，大小/密度随麦克风音量变化；语音小图标显示；
 - `~` 长按仍是光标旁的扁平打字卡；
 - 关闭应用或托盘「恢复系统光标」还原；去掉环境变量重启即恢复原样。
 - 这是实验开关：只覆盖主屏；崩溃后下次启动自愈还原；强杀后若光标残留，重启应用或托盘还原即可。
@@ -99,7 +174,7 @@ CURSORMIND_CURSOR_UI=1 npm start
   外加一条渐变亮芯线把整条串起来；
 - **性能**：不再用逐帧 `ctx.filter` 模糊（那是"桌面卡、语音栏不跟手"的元凶）；
   画布静止时不重绘、拖尾重绘限速 ~60fps、只有球真正可见时才写 DOM transform；
-- 125Hz 鼠标轮询（8ms）+ 弹簧跟随（`SPRING_K=700`），稳态滞后约速度的 5%，语音胶囊跟手；
+- 125Hz 鼠标轮询（8ms）+ 弹簧跟随（`SPRING_K=700`），稳态滞后约速度的 5%，语音小图标跟手；
 - 瞬移保护（>220 DIP 的单帧跳变清空重来），全屏无跳点；
 - **系统原生鼠标箭头始终显示在拖尾最前方**（不替换、不隐藏系统光标）。
 

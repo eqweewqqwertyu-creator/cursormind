@@ -1,0 +1,50 @@
+{"id":"g-001","text":"复制","source":"voice","ctx":{"clipboard":{"hasText":true}},"expect":{"capability":"basic_edit","params":{"op":"copy"},"fast":true}}
+{"id":"g-002","text":"帮我复制一下","source":"voice","ctx":{"clipboard":{"hasText":true}},"expect":{"capability":"basic_edit","params":{"op":"copy"},"fast":true}}
+{"id":"g-003","text":"删除","source":"voice","ctx":{},"expect":{"capability":"basic_edit","params":{"op":"delete"},"fast":true}}
+{"id":"g-004","text":"全选","source":"voice","ctx":{},"expect":{"capability":"basic_edit","params":{"op":"select_all"},"fast":true}}
+{"id":"g-005","text":"撤销","source":"voice","ctx":{},"expect":{"capability":"basic_edit","params":{"op":"undo"},"fast":true}}
+{"id":"g-006","text":"重做","source":"voice","ctx":{},"expect":{"capability":"basic_edit","params":{"op":"redo"},"fast":true}}
+{"id":"g-007","text":"复制这行字","source":"voice","ctx":{},"expect":{"capability":"basic_edit","params":{"op":"copy"},"fast":false}}
+{"id":"g-008","text":"复制并优化这段","source":"voice","ctx":{},"expect":{"capability":"clarify","fast":false}}
+{"id":"g-009","text":"优化一下这段","source":"voice","ctx":{},"expect":{"capability":"polish","params":{"mode":"polish"},"fast":true}}
+{"id":"g-010","text":"润色这句","source":"voice","ctx":{},"expect":{"capability":"polish","params":{"mode":"polish"},"fast":true}}
+{"id":"g-011","text":"怎么优化这段","source":"voice","ctx":{},"expect":{"capability":"screen_guide","params":{"question":"怎么优化这段"},"fast":false}}
+{"id":"g-012","text":"把你好三个字输入到框里","source":"voice","ctx":{},"expect":{"capability":"input_text","params":{"text":"你好"},"fast":true}}
+{"id":"g-013","text":"把我爱你三个字粘贴到此处","source":"voice","ctx":{},"expect":{"capability":"input_text","params":{"text":"我爱你"},"fast":true}}
+{"id":"g-014","text":"把会议纪要输入到框里","source":"voice","ctx":{},"expect":{"capability":"input_text","accept":["input_text","clarify"],"params":{"text":"会议纪要"},"fast":false}}
+{"id":"g-015","text":"粘贴","source":"voice","ctx":{"clipboard":{"hasText":true}},"expect":{"capability":"paste","params":{},"fast":true}}
+{"id":"g-016","text":"帮我粘贴到这","source":"voice","ctx":{"clipboard":{"hasText":true}},"expect":{"capability":"paste","params":{},"fast":true}}
+{"id":"g-017","text":"把这个粘贴到这","source":"voice","ctx":{"clipboard":{"hasText":true}},"expect":{"capability":"paste","params":{},"fast":false}}
+{"id":"g-018","text":"把DeepSeek官网粘贴到这","source":"voice","ctx":{"clipboard":{"hasText":true}},"expect":{"capability":"search_paste","params":{"query":"DeepSeek官网"},"fast":true}}
+{"id":"g-019","text":"搜索DeepSeek官网然后粘贴","source":"voice","ctx":{"clipboard":{"hasText":true}},"expect":{"capability":"search_paste","params":{"query":"DeepSeek官网"},"fast":true}}
+{"id":"g-020","text":"把这段翻译成英文然后粘贴到框里","source":"voice","ctx":{"clipboard":{"hasText":true}},"expect":{"capability":"clarify","fast":false}}
+{"id":"g-021","text":"写个脚本","source":"voice","ctx":{},"expect":{"capability":"desktop_task","params":{"task":"写个脚本","mcp":false},"fast":true}}
+{"id":"g-022","text":"帮我生成一个报告文件","source":"voice","ctx":{},"expect":{"capability":"desktop_task","params":{"task":"帮我生成一个报告文件","mcp":false},"fast":true}}
+{"id":"g-023","text":"生成一个 PDF","source":"voice","ctx":{},"expect":{"capability":"desktop_task","params":{"task":"生成一个 PDF","mcp":false},"fast":false}}
+{"id":"g-024","text":"做一份 PPT","source":"voice","ctx":{},"expect":{"capability":"desktop_task","params":{"task":"做一份 PPT","mcp":false},"fast":false}}
+{"id":"g-025","text":"写一份周报","source":"voice","ctx":{},"expect":{"capability":"desktop_task","params":{"task":"写一份周报","mcp":false},"fast":false}}
+{"id":"g-026","text":"用 blender 建个模型","source":"voice","ctx":{"mcpServers":[{"name":"Blender","serverName":"blender"}]},"expect":{"capability":"desktop_task","params":{"task":"用 blender 建个模型","mcp":true},"fast":true}}
+{"id":"g-027","text":"微信设置在哪","source":"voice","ctx":{},"expect":{"capability":"screen_guide","params":{"question":"微信设置在哪"},"fast":true}}
+{"id":"g-028","text":"怎么用微信发图片","source":"voice","ctx":{},"expect":{"capability":"screen_guide","params":{"question":"怎么用微信发图片"},"fast":true}}
+{"id":"g-029","text":"这个图标是什么","source":"voice","ctx":{},"expect":{"capability":"screen_guide","params":{"question":"这个图标是什么"},"fast":true}}
+{"id":"g-030","text":"教我怎么写脚本","source":"voice","ctx":{},"expect":{"capability":"screen_guide","params":{"question":"教我怎么写脚本"},"fast":false}}
+{"id":"g-031","text":"怎么复制","source":"voice","ctx":{},"expect":{"capability":"screen_guide","params":{"question":"怎么复制"},"fast":false}}
+{"id":"g-032","text":"帮我写个脚本并复制到桌面","source":"voice","ctx":{},"expect":{"capability":"desktop_task","params":{"task":"帮我写个脚本并复制到桌面","mcp":false},"fast":false}}
+{"id":"g-033","text":"这个怎么用","source":"voice","ctx":{"attachments":{"total":1,"ready":1}},"expect":{"capability":"image_qa","params":{"question":"这个怎么用"},"fast":true}}
+{"id":"g-034","text":"把图里的字整理成文档","source":"voice","ctx":{"attachments":{"total":1,"ready":1}},"expect":{"capability":"clarify","fast":true}}
+{"id":"g-035","text":"粘贴","source":"voice","ctx":{"clipboard":{"hasText":false}},"expect":{"capability":"clarify","fast":true}}
+{"id":"g-036","text":"帮忙找一下设置","source":"voice","ctx":{},"expect":{"capability":"screen_guide","params":{"question":"帮忙找一下设置"},"fast":false}}
+{"id":"g-037","text":"打开微信","source":"voice","ctx":{},"expect":{"capability":"screen_guide","params":{"question":"打开微信"},"fast":false}}
+{"id":"g-038","text":"帮我在微信里发消息给张三","source":"voice","ctx":{},"expect":{"capability":"clarify","fast":false}}
+{"id":"g-039","text":"删除这个文件","source":"voice","ctx":{},"expect":{"capability":"clarify","fast":false}}
+{"id":"g-040","text":"全选所有内容","source":"voice","ctx":{},"expect":{"capability":"basic_edit","params":{"op":"select_all"},"fast":false}}
+{"id":"g-041","text":"撤销刚才的操作","source":"voice","ctx":{},"expect":{"capability":"basic_edit","params":{"op":"undo"},"fast":false}}
+{"id":"g-042","text":"把你好输入到框里","source":"voice","ctx":{},"expect":{"capability":"input_text","params":{"text":"你好"},"fast":false}}
+{"id":"g-043","text":"帮我把这段话润色一下发到微信","source":"voice","ctx":{},"expect":{"capability":"clarify","fast":false}}
+{"id":"g-044","text":"这块是什么","source":"voice","ctx":{"lassoAvailable":true,"legacyAttach":true},"expect":{"capability":"lasso_qa","params":{"question":"这块是什么"},"fast":true}}
+{"id":"g-045","text":"这个是什么","source":"voice","ctx":{},"expect":{"capability":"screen_guide","params":{"question":"这个是什么"},"fast":true}}
+{"id":"g-046","text":"帮我做个表格","source":"voice","ctx":{},"expect":{"capability":"desktop_task","params":{"task":"帮我做个表格","mcp":false},"fast":true}}
+{"id":"g-047","text":"整理一下桌面文件","source":"voice","ctx":{},"expect":{"capability":"desktop_task","params":{"task":"整理一下桌面文件","mcp":false},"fast":true}}
+{"id":"g-048","text":"怎么整理桌面文件","source":"voice","ctx":{},"expect":{"capability":"screen_guide","params":{"question":"怎么整理桌面文件"},"fast":false}}
+{"id":"g-049","text":"把这段优化一下","source":"voice","ctx":{},"expect":{"capability":"polish","params":{"mode":"polish"},"fast":true}}
+{"id":"g-050","text":"搜一下 DeepSeek 官网","source":"voice","ctx":{},"expect":{"capability":"clarify","fast":false}}

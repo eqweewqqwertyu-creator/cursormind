@@ -121,6 +121,41 @@ export function hasReady(): boolean {
   return records.some((r) => r.status === 'ready' && !r.cancelled);
 }
 
+/** 最近一次就绪的圈选附件（主进程内部用：表格编辑需要它的屏幕矩形）。 */
+export function getLastReadyLasso(): {
+  rect: { x: number; y: number; width: number; height: number };
+  dataUrl: string;
+  width: number;
+  height: number;
+} | null {
+  for (let i = records.length - 1; i >= 0; i--) {
+    const r = records[i];
+    if (r.status === 'ready' && !r.cancelled && r.source === 'lasso' && r.rect) {
+      return { rect: { ...r.rect }, dataUrl: r.dataUrl, width: r.width, height: r.height };
+    }
+  }
+  return null;
+}
+
+/** 所有就绪圈选图（主进程内部用：传给 dsh 作为任务文件上下文）。 */
+export function getReadyLassos(): Array<{
+  id: string;
+  dataUrl: string;
+  width: number;
+  height: number;
+  rect?: { x: number; y: number; width: number; height: number };
+}> {
+  return records
+    .filter((r) => r.status === 'ready' && !r.cancelled && r.source === 'lasso')
+    .map((r) => ({
+      id: r.id,
+      dataUrl: r.dataUrl,
+      width: r.width,
+      height: r.height,
+      rect: r.rect ? { ...r.rect } : undefined,
+    }));
+}
+
 export function readyCount(): number {
   return records.filter((r) => r.status === 'ready' && !r.cancelled).length;
 }

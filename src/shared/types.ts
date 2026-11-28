@@ -88,7 +88,13 @@ export type SpriteCommand =
   // 预热帧采集：只隐藏 ball 态星芒，避免小星芒被截进圈选图（不影响胶囊/面板）
   | { type: 'warmCapture'; on: boolean }
   // 光标 UI 配置：enabled=替换系统光标；glowOnly=保留系统光标，只叠加音量辉光
-  | { type: 'cursorConfig'; enabled: boolean; glowOnly: boolean };
+  | { type: 'cursorConfig'; enabled: boolean; glowOnly: boolean }
+  // ---- 语音播放（overlay 始终可见，WebAudio 在隐藏面板里会被冻结） ----
+  | { type: 'audioSrc'; src: string }
+  | { type: 'audioPcmStart'; id: string; sampleRate: number }
+  | { type: 'audioPcm'; id: string; pcm: Uint8Array; sampleRate: number }
+  | { type: 'audioPcmEnd'; id: string }
+  | { type: 'audioStop' };
 
 // 用户动作（适配器 → 主进程）
 export interface UserAction {

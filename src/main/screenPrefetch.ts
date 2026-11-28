@@ -73,6 +73,26 @@ export function getRecentForeground(maxAgeMs = 30_000): ForegroundInfo | null {
   return null;
 }
 
+export interface ShotPeek {
+  shot: ScreenShot | null;
+  ageMs: number | null;
+  inflight: boolean;
+}
+
+/**
+ * 非阻塞查看最近截图：只读现有快照，不等在途预取，不读 frameCache。
+ * 路由决策只需要「有没有截图/多大/多旧」，绝不能在这里 await 截图。
+ */
+export function peekRecentShot(maxAgeMs = 15_000): ShotPeek {
+  const now = Date.now();
+  const fresh = recent && recent.shot && now - recent.at <= maxAgeMs ? recent.shot : null;
+  return {
+    shot: fresh,
+    ageMs: recent ? now - recent.at : null,
+    inflight: !!inflight,
+  };
+}
+
 export function clearPrefetch(): void {
   recent = null;
 }

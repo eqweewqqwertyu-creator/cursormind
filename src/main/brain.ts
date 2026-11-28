@@ -123,6 +123,12 @@ export class Brain {
     return best;
   }
 
+  /** 作废在途轮次但保留历史/不触发退场 UI（新问题提交、路由接管时用） */
+  abortInFlight(): void {
+    this.turn++;
+    this.agent.abortInFlight();
+  }
+
   /** 重置对话：清空历史、取消进行中的轮次，开始新对话 */
   newConversation(): void {
     this.turn++;
@@ -133,6 +139,11 @@ export class Brain {
     setTimeout(() => {
       sendCommand({ type: 'clear' });
     }, 1600);
+  }
+
+  /** 最近是否已经指过路（Esc 停语音时保留指路环） */
+  hasActiveGuide(): boolean {
+    return this.agent.hasActiveGuide();
   }
 
   /** 退场（Esc 触发） */

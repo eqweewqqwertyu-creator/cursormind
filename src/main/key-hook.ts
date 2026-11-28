@@ -1,18 +1,14 @@
 /**
- * `~` 键检测客户端（2026-11-27 v5：文件事件 + 启动器 WMI 旁车）。
+ * `~` 键检测客户端（2026-11-28 v6：低级键盘钩子 + 文件事件）。
  *
- * 实测结论（本机 Win11 26200）：
- *  - globalShortcut/RegisterHotKey 对 `~` 注册成功但回调永不触发（输入驱动抢键）；
- *  - 低级键盘钩子（Electron+koffi / 独立 node / C# 消息泵）都收不到按键回调；
- *  - GetAsyncKeyState 轮询在「启动器 PowerShell 通过 WMI 拉起的进程」里工作正常，
- *    但在 **Electron 自己 spawn 的子进程**里恒为 0（本机特殊环境，已实测对比）；
- *  - Electron 主进程里同样恒为 0。
+ * `scripts/start.ps1` 启动 `dist/helper/CursorMindHook.exe`（WH_KEYBOARD_LL，独立进程 +
+ * Win32 消息泵）。钩子把 `~` 吞掉（return 1），所以输入法/前台应用收不到这个键，
+ * 不会再打出 `·`；同时把 down/up 追加到 `.temp/tilde-events.log`，本模块轮询该文件。
+ * 钩子写 `.temp/tilde-sidecar.alive`（PID）；主进程每 5s 刷 `.temp/tilde-heartbeat`，
+ * 钩子 20s 收不到心跳就退出（不留孤儿）。
  *
- * 所以：`~` 轮询由 `scripts/start.ps1` 通过 WMI 拉起 `scripts/tilde-sidecar.ps1`，
- * 旁车把 down/up 写进 `.temp/tilde-events.log`；本模块轮询该文件并转发给 index.ts。
- * 主进程每 5s 刷新 `.temp/tilde-heartbeat`，旁车 20s 收不到心跳就自行退出（不留孤儿）。
- *
- * 兜底：旁车不存在时（比如直接 npm start），index.ts 里的 ` 全局热键与主进程轮询仍会在支持的环境下生效。
+ * 兜底：钩子 exe 缺失时 start.ps1 退回 `scripts/tilde-sidecar.ps1` 轮询（只观察不吞键，
+ * 输入法仍可能打出 `·`）；index.ts 的 ` 全局热键仍保留。
  */
 import * as fs from 'fs';
 import * as path from 'path';
@@ -86,9 +82,15 @@ export function installTildeHook(cbDown: () => void, cbUp: () => void): boolean 
   onDown = cbDown;
   onUp = cbUp;
   try { fs.mkdirSync(tempDir(), { recursive: true }); } catch { /* 忽略 */ }
-  // 清事件文件、启动心跳（旁车据此判断主进程存活）
-  try { fs.writeFileSync(eventFile(), ''); } catch { /* 忽略 */ }
-  seen = 0;
+  // 低级钩子先写 ready；不要清空事件文件（会破坏钩子的追加偏移）。
+  // 只跳过安装前已有的行，安装后的 down/up 才处理。
+  let existing = 0;
+  try {
+    if (fs.existsSync(eventFile())) {
+      existing = fs.readFileSync(eventFile(), 'utf-8').split(/\r?\n/).filter((l) => l.length > 0).length;
+    }
+  } catch { existing = 0; }
+  seen = existing;
   const beat = (): void => {
     try { fs.writeFileSync(heartbeatFile(), String(Date.now())); } catch { /* 忽略 */ }
   };
@@ -101,9 +103,9 @@ export function installTildeHook(cbDown: () => void, cbUp: () => void): boolean 
   setTimeout(() => {
     const pid = readMarkerPid();
     if (pid !== null && pidAlive(pid)) {
-      log('~ 旁车就绪 pid=' + pid);
+      log('~ 低级钩子就绪 pid=' + pid);
     } else {
-      log('未检测到 ~ 旁车（请用 灵标.lnk 启动，~ 才可用）');
+      log('未检测到 ~ 低级钩子（请用 灵标.lnk 启动，~ 才可用）');
     }
   }, 2500);
   return true;

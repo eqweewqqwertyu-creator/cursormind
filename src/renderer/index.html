@@ -39,7 +39,10 @@
         opacity 0.2s ease,
         width 0.35s cubic-bezier(0.22, 1, 0.36, 1),
         height 0.35s cubic-bezier(0.22, 1, 0.36, 1),
-        border-radius 0.35s cubic-bezier(0.22, 1, 0.36, 1);
+        border-radius 0.35s cubic-bezier(0.22, 1, 0.36, 1),
+        background-color 0.18s ease,
+        border-color 0.18s ease,
+        box-shadow 0.18s ease;
       /* 只提升 transform：width/height 的 will-change 会让每次形变多一层栅格化 */
       will-change: transform;
       pointer-events: none;
@@ -51,6 +54,17 @@
     body.cursor-glow-only #orb.ball { opacity: 0 !important; }
     body.cursor-glow-only #orb.capsule { display: none !important; }
     body.cursor-glow-only #attachstrip { display: none !important; }
+    /* ---- 语音态：不膨胀成胶囊，星芒原位变成小型竖条音频可视化 ---- */
+    #orb.voice {
+      background: var(--surface);
+      border: 1px solid var(--line);
+      box-shadow: var(--shadow-sm);
+    }
+    #orb.voice #spark { opacity: 0; animation: none; }
+    /* 语音结束：白底/竖条先保留，星芒同时淡入，260ms 后再摘 voice 白底 */
+    #orb.voice.voice-out #spark { opacity: 1; }
+    #orb.voice #wave { opacity: 1; transition: opacity 0.22s ease; }
+    #orb.voice.voice-out #wave { opacity: 0; }
     /* ---- 星芒（ball 态）：纯色蓝，待机 3s 呼吸；思考时缓旋 ---- */
     #spark {
       display: block;
@@ -80,36 +94,57 @@
       border: 2px solid var(--accent);
       box-shadow: 0 0 0 2px rgba(255, 255, 255, 0.92);
     }
-    /* ---- 语音附件浮条（胶囊上方；只展示、不可点，overlay 穿透） ---- */
+    /* ---- 语音圈选附件：多张照片叠成一摞（只展示、不可点，overlay 穿透） ---- */
     #attachstrip {
       position: fixed;
       left: 0; top: 0;
-      display: none;
-      align-items: center;
-      gap: 6px;
-      padding: 4px;
-      background: var(--surface);
-      border: 1px solid var(--line);
-      border-radius: var(--r-md);
-      box-shadow: var(--shadow-sm);
+      display: block;
+      width: 84px;
+      height: 84px;
+      opacity: 0;
+      visibility: hidden;
       pointer-events: none;
       z-index: 5;
       will-change: transform;
+      transition: opacity 0.18s ease, visibility 0s 0.18s;
     }
-    #attachstrip.show { display: flex; }
+    #attachstrip.show {
+      opacity: 1;
+      visibility: visible;
+      transition: opacity 0.18s ease;
+    }
     .astrip-thumb {
-      width: 44px; height: 44px;
-      flex: none;
-      border-radius: var(--r-sm);
+      position: absolute;
+      left: 50%;
+      top: 50%;
+      width: 52px;
+      height: 52px;
+      margin-left: -26px;
+      margin-top: -26px;
+      border-radius: 10px;
       overflow: hidden;
-      background: var(--bg);
-      border: 1px solid var(--line);
+      background: #fff;
+      border: 2px solid #fff; /* 相纸白边 */
+      box-shadow: 0 6px 16px rgba(20, 20, 26, 0.22), 0 1px 3px rgba(20, 20, 26, 0.16);
+      transform-origin: 50% 50%;
+      transition: transform 0.28s var(--ease), box-shadow 0.28s var(--ease);
     }
+    .astrip-thumb.is-new { animation: astrip-in 0.3s var(--ease) backwards; }
     .astrip-thumb img { width: 100%; height: 100%; object-fit: cover; display: block; }
+    /* 后进来的照片压在最上面；后面的照片只露出错开的边角 */
+    .astrip-thumb:nth-last-child(1) { z-index: 4; transform: translate(0, 0) rotate(-2deg); }
+    .astrip-thumb:nth-last-child(2) { z-index: 3; transform: translate(-9px, -8px) rotate(-8deg); }
+    .astrip-thumb:nth-last-child(3) { z-index: 2; transform: translate(9px, -7px) rotate(7deg); }
+    .astrip-thumb:nth-last-child(4) { z-index: 1; transform: translate(-4px, 9px) rotate(-5deg); }
     .astrip-thumb.pending {
       background: var(--bg-soft);
       border-style: dashed;
+      border-color: var(--line-strong);
       animation: v-pulse 1.2s ease-in-out infinite;
+    }
+    @keyframes astrip-in {
+      /* 不淡出到 0：新照片从略小/略下的位置滑上来，始终可见，避免出现消失断层 */
+      from { transform: translate(0, 5px) rotate(0deg) scale(0.92); }
     }
     @keyframes v-pulse { 0%, 100% { opacity: 0.55; } 50% { opacity: 1; } }
     /* 实时截图兜底：整层隐藏（正常走预热帧，不用这里） */

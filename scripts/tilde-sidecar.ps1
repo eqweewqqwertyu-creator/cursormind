@@ -9,6 +9,10 @@ param(
 )
 $ErrorActionPreference = 'Continue'
 
+# 单实例：启动器/主进程可能各拉起一个，只保留一个轮询旁车
+$mutex = New-Object System.Threading.Mutex($false, 'CursorMindTildeSidecar')
+if (-not $mutex.WaitOne(0)) { exit 0 }
+
 Add-Type -TypeDefinition @"
 using System;
 using System.Runtime.InteropServices;

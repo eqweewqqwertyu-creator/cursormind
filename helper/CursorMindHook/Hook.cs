@@ -9,6 +9,7 @@
 // 协议（stdout）：ready / fail / down / up
 // 参数：CursorMindHook.exe <项目根目录>；项目根 .temp/accept-injected 存在时放行注入事件（自动化测试用）
 using System;
+using System.Diagnostics;
 using System.IO;
 using System.Runtime.InteropServices;
 using System.Threading;
@@ -117,10 +118,18 @@ internal static class Program
     private static bool _acceptInjectedArg;
     private static bool _logAll;
     private static bool _selfTest;
+    private static bool _persist;
+    private static string _eventFile = "";
+    private static string _markerFile = "";
+    private static string _heartbeatFile = "";
 
     private static void Emit(string line)
     {
         try { Console.Out.WriteLine(line); Console.Out.Flush(); } catch { /* 父进程已退出 */ }
+        if (_eventFile.Length > 0)
+        {
+            try { File.AppendAllText(_eventFile, line + "\n"); } catch { /* 事件文件不可写 */ }
+        }
     }
 
     private static bool AcceptInjected()
@@ -166,8 +175,12 @@ internal static class Program
         for (int i = 1; i < args.Length; i++)
         {
             if (args[i] == "--accept-injected") _acceptInjectedArg = true;
-            if (args[i] == "--log-all") _logAll = true;
-            if (args[i] == "--self-test") _selfTest = true;
+            else if (args[i] == "--log-all") _logAll = true;
+            else if (args[i] == "--self-test") _selfTest = true;
+            else if (args[i] == "--persist") _persist = true;
+            else if (args[i] == "--event-file" && i + 1 < args.Length) _eventFile = args[++i];
+            else if (args[i] == "--marker-file" && i + 1 < args.Length) _markerFile = args[++i];
+            else if (args[i] == "--heartbeat-file" && i + 1 < args.Length) _heartbeatFile = args[++i];
         }
         _proc = HookCallback;
         uint tid = GetCurrentThreadId();
@@ -178,6 +191,10 @@ internal static class Program
             return 3;
         }
         Emit("ready");
+        if (_markerFile.Length > 0)
+        {
+            try { File.WriteAllText(_markerFile, Process.GetCurrentProcess().Id.ToString()); } catch { /* 标记失败不影响钩子 */ }
+        }
 
         if (_selfTest)
         {
@@ -191,14 +208,50 @@ internal static class Program
             st.Start();
         }
 
-        // 父进程关掉 stdin → 退出。用后台线程阻塞读，读到 EOF 就给主线程发 WM_QUIT。
-        Thread reader = new Thread(() =>
+        // 心跳：主进程每 5s 刷新；20s 不刷新就退出，避免留下孤儿钩子。
+        if (_heartbeatFile.Length > 0)
         {
-            try { while (Console.In.ReadLine() != null) { } } catch { }
-            PostThreadMessage(tid, WM_QUIT, IntPtr.Zero, IntPtr.Zero);
-        });
-        reader.IsBackground = true;
-        reader.Start();
+            Thread hb = new Thread(() =>
+            {
+                while (true)
+                {
+                    Thread.Sleep(2000);
+                    try
+                    {
+                        if (!File.Exists(_heartbeatFile))
+                        {
+                            PostThreadMessage(tid, WM_QUIT, IntPtr.Zero, IntPtr.Zero);
+                            return;
+                        }
+                        double age = (DateTime.Now - File.GetLastWriteTime(_heartbeatFile)).TotalSeconds;
+                        if (age > 20)
+                        {
+                            PostThreadMessage(tid, WM_QUIT, IntPtr.Zero, IntPtr.Zero);
+                            return;
+                        }
+                    }
+                    catch
+                    {
+                        PostThreadMessage(tid, WM_QUIT, IntPtr.Zero, IntPtr.Zero);
+                        return;
+                    }
+                }
+            });
+            hb.IsBackground = true;
+            hb.Start();
+        }
+
+        // 父进程关掉 stdin → 退出。--persist 时由启动器/心跳负责回收。
+        if (!_persist)
+        {
+            Thread reader = new Thread(() =>
+            {
+                try { while (Console.In.ReadLine() != null) { } } catch { }
+                PostThreadMessage(tid, WM_QUIT, IntPtr.Zero, IntPtr.Zero);
+            });
+            reader.IsBackground = true;
+            reader.Start();
+        }
 
         MSG msg;
         while (GetMessage(out msg, IntPtr.Zero, 0, 0) > 0)

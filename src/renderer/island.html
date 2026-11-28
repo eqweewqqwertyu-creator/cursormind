@@ -6,48 +6,89 @@
   <link rel="stylesheet" href="./theme.css" />
   <link rel="stylesheet" href="./island.css" />
 </head>
-<body>
-  <div id="island" data-shape="idle" data-state="idle">
-    <div id="pill" class="pill" role="button" tabindex="0" aria-expanded="false" aria-label="灵标灵动岛">
-      <svg class="star" viewBox="0 0 52 52" aria-hidden="true">
-        <path d="M23.554 41.2204C24.92 44.3354 25.603 47.6638 25.603 51.2055C25.603 47.6638 26.264 44.3354 27.587 41.2204C28.952 38.1054 30.787 35.3958 33.091 33.0916C35.396 30.7873 38.105 28.9738 41.22 27.651C44.335 26.2855 47.664 25.6028 51.205 25.6028C47.664 25.6028 44.335 24.9414 41.22 23.6185C38.105 22.2531 35.396 20.4182 33.091 18.114C30.787 15.8097 28.952 13.1001 27.587 9.98507C26.264 6.87007 25.603 3.54171 25.603 0C25.603 3.54171 24.92 6.87007 23.554 9.98507C22.232 13.1001 20.418 15.8097 18.114 18.114C15.81 20.4182 13.1 22.2531 9.985 23.6185C6.87 24.9414 3.542 25.6028 0 25.6028C3.542 25.6028 6.87 26.2855 9.985 27.651C13.1 28.9738 15.81 30.7873 18.114 33.0916C20.418 35.3958 22.232 38.1054 23.554 41.2204Z" fill="currentColor" />
-      </svg>
-      <span id="pillText" class="pill-text">灵标</span>
-      <span id="pillCount" class="pill-count" hidden>0</span>
-      <span id="wave" class="wave" aria-hidden="true"><i></i><i></i><i></i><i></i></span>
-      <span id="pillDot" class="pill-dot" aria-hidden="true"></span>
-      <span class="chevron" aria-hidden="true">
-        <svg viewBox="0 0 24 24"><path d="M6 9l6 6 6-6"/></svg>
-      </span>
-    </div>
+<body data-motion="full">
+  <div id="stage" class="stage">
+    <main id="island" data-state="idle" data-shape="idle" data-expanded="false">
+      <div class="surface" aria-hidden="true"></div>
 
-    <section id="panel" class="panel" inert>
-      <header class="panel-head">
-        <div class="head-main">
-          <span id="stateDot" class="state-dot"></span>
-          <span id="headTitle" class="head-title">后台任务</span>
-          <span id="headCount" class="head-count"></span>
+      <button id="capsule" class="capsule" type="button" aria-label="灵标灵动岛" aria-expanded="false" aria-controls="panel">
+        <span class="lead" aria-hidden="true">
+          <span class="star-glow"></span>
+          <svg class="star" viewBox="0 0 52 52">
+            <path d="M23.554 41.2204C24.92 44.3354 25.603 47.6638 25.603 51.2055C25.603 47.6638 26.264 44.3354 27.587 41.2204C28.952 38.1054 30.787 35.3958 33.091 33.0916C35.396 30.7873 38.105 28.9738 41.22 27.651C44.335 26.2855 47.664 25.6028 51.205 25.6028C47.664 25.6028 44.335 24.9414 41.22 23.6185C38.105 22.2531 35.396 20.4182 33.091 18.114C30.787 15.8097 28.952 13.1001 27.587 9.98507C26.264 6.87007 25.603 3.54171 25.603 0C25.603 3.54171 24.92 6.87007 23.554 9.98507C22.232 13.1001 20.418 15.8097 18.114 18.114C15.81 20.4182 13.1 22.2531 9.985 23.6185C6.87 24.9414 3.542 25.6028 0 25.6028C3.542 25.6028 6.87 26.2855 9.985 27.651C13.1 28.9738 15.81 30.7873 18.114 33.0916C20.418 35.3958 22.232 38.1054 23.554 41.2204Z" fill="currentColor" />
+          </svg>
+        </span>
+
+        <span id="copy" class="copy">
+          <span id="statusLabel" class="label">随时待命</span>
+          <span id="statusSub" class="sub">灵标</span>
+        </span>
+
+        <span id="badge" class="badge" hidden></span>
+
+        <span id="indicator" class="indicator" aria-hidden="true">
+          <span class="ind ind-idle"><i></i></span>
+          <span class="ind ind-thinking"><i></i><i></i><i></i></span>
+          <span class="ind ind-streaming"><i></i><i></i><i></i><i></i><i></i></span>
+          <svg class="ind ind-tools" viewBox="0 0 24 24">
+            <circle class="track" cx="12" cy="12" r="8.5" />
+            <circle class="arc" cx="12" cy="12" r="8.5" />
+            <circle class="core" cx="12" cy="12" r="2.2" />
+          </svg>
+          <span class="ind ind-waiting"><i></i><i></i><b></b></span>
+          <svg class="ind ind-completed" viewBox="0 0 24 24">
+            <circle class="disc" cx="12" cy="12" r="10" />
+            <path class="tick" d="M7.4 12.4l3.1 3.1 6.1-6.4" />
+          </svg>
+          <span class="ind ind-paused"><i></i><i></i></span>
+          <svg class="ind ind-error" viewBox="0 0 24 24">
+            <circle class="disc" cx="12" cy="12" r="10" />
+            <path class="bang" d="M12 7.2v6" />
+            <circle class="dot" cx="12" cy="16.7" r="1.15" />
+          </svg>
+        </span>
+      </button>
+
+      <section id="panel" class="panel" inert aria-label="后台任务">
+        <div id="taskCard" class="card task" hidden>
+          <div class="task-top"><span id="taskTitle">后台任务</span><time id="taskTime"></time></div>
+          <p id="taskDetail"></p>
+          <div id="plan" class="plan" hidden>
+            <div class="plan-head"><span>步骤</span><span id="planCount" class="num"></span></div>
+            <div class="bar"><i id="planBar"></i></div>
+          </div>
+          <div id="trail" class="trail" hidden></div>
+          <div id="meta" class="meta"></div>
         </div>
-        <div class="head-actions">
-          <button id="btnCollapse" class="icon-btn" type="button" title="收起">
-            <svg viewBox="0 0 24 24"><path d="M6 9l6 6 6-6"/></svg>
-          </button>
-          <button id="btnHide" class="icon-btn" type="button" title="隐藏灵动岛">
-            <svg viewBox="0 0 24 24"><path d="M5 5l14 14"/><path d="M9.5 9.5A3 3 0 0 0 12 15c1.2 0 2.3-.7 2.8-1.8"/><path d="M4 12s3-5 8-5c1 0 1.9.2 2.7.6"/><path d="M20 12s-3 5-8 5c-1 0-1.9-.2-2.7-.6"/></svg>
+
+        <div id="others" class="group" hidden>
+          <div class="group-head">其他任务</div>
+          <ul id="otherList" class="rows"></ul>
+        </div>
+
+        <div id="empty" class="card empty" hidden>
+          <div class="empty-title">暂无后台任务</div>
+          <div class="empty-hint">按 ~ 语音下任务，或点「问灵标」</div>
+        </div>
+
+        <div class="footer">
+          <button id="stop" class="stop" type="button" hidden><span class="stop-glyph" aria-hidden="true"></span><span id="stopLabel">停止任务</span></button>
+          <button id="viewBtn" class="ghost view" type="button" hidden>看结果</button>
+          <button id="askBtn" class="open-island" type="button">问灵标</button>
+          <button id="clearBtn" class="ghost" type="button">清除已结束</button>
+          <button id="hideBtn" class="hide" type="button" title="可从托盘重新显示">隐藏</button>
+          <button id="settingsBtn" class="footer-icon" type="button" title="设置" aria-label="设置">
+            <svg viewBox="0 0 24 24" aria-hidden="true">
+              <circle cx="12" cy="12" r="3.2"/>
+              <path d="M19.4 15a1.7 1.7 0 0 0 .34 1.87l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.7 1.7 0 0 0-1.87-.34 1.7 1.7 0 0 0-1.03 1.56V21a2 2 0 1 1-4 0v-.09A1.7 1.7 0 0 0 8.9 19.4a1.7 1.7 0 0 0-1.87.34l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06A1.7 1.7 0 0 0 4.6 15a1.7 1.7 0 0 0-1.56-1.03H3a2 2 0 1 1 0-4h.09A1.7 1.7 0 0 0 4.6 8.9a1.7 1.7 0 0 0-.34-1.87l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06A1.7 1.7 0 0 0 8.9 4.6a1.7 1.7 0 0 0 1.03-1.56V3a2 2 0 1 1 4 0v.09A1.7 1.7 0 0 0 15 4.6a1.7 1.7 0 0 0 1.87-.34l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06A1.7 1.7 0 0 0 19.4 8.9a1.7 1.7 0 0 0 1.56 1.03H21a2 2 0 1 1 0 4h-.09A1.7 1.7 0 0 0 19.4 15Z"/>
+            </svg>
           </button>
         </div>
-      </header>
+      </section>
 
-      <div id="taskList" class="task-list"></div>
-
-      <footer class="panel-foot">
-        <button id="btnAsk" class="btn primary" type="button">问灵标</button>
-        <button id="btnClear" class="btn" type="button">清除已结束</button>
-        <span class="foot-hint">点岛外或 Esc 收起</span>
-      </footer>
-    </section>
+      <div class="edge-light" aria-hidden="true"></div>
+    </main>
   </div>
-
   <script src="./island.js"></script>
 </body>
 </html>

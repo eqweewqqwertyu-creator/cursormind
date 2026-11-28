@@ -51,7 +51,7 @@
     .panel.landed .panel-inner { opacity: 1; transform: translateY(0); }
 
     /* ---------- 搜索面板内容 ---------- */
-    /* 打字模式（compact）：Gemini 式横向小卡——只留输入行 + 预设问题排，贴鼠标右下角 */
+    /* 打字模式（compact）：Gemini 式横向小卡——只留可拖动的输入行，贴鼠标右下角 */
     .panel.compact .reply { display: none !important; }
     .panel.compact #reset { display: none; }
     .panel.compact .askrow { padding: 12px 14px; }
@@ -105,31 +105,23 @@
       animation: att-spin 0.8s linear infinite;
     }
     @keyframes att-spin { to { transform: rotate(360deg); } }
-    #quickRow {
-      display: none;
+    /* 对话栏拖动把手 */
+    .drag-handle {
       flex: none;
-      padding: 0 12px 10px;
-      gap: 8px;
-      overflow: hidden;
-    }
-    .panel.compact #quickRow { display: flex; }
-    .quick-btn {
-      flex: 1;
-      min-width: 0;
-      border: 1px solid transparent;
-      background: var(--sunken);
-      border-radius: var(--r-pill);
-      padding: 6px 10px;
-      font-size: 12px;
-      color: var(--ink-2);
-      cursor: pointer;
-      font-family: inherit;
-      white-space: nowrap;
-      overflow: hidden;
-      text-overflow: ellipsis;
+      width: 16px;
+      height: 26px;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      color: var(--ink-3);
+      cursor: grab;
+      border-radius: var(--r-sm);
+      touch-action: none;
       transition: background-color var(--dur-fast) var(--ease), color var(--dur-fast) var(--ease);
     }
-    .quick-btn:hover { background: var(--bg-hover); color: var(--ink); }
+    .drag-handle:hover { background: var(--bg-hover); color: var(--ink-2); }
+    .drag-handle.dragging { cursor: grabbing; background: var(--bg-hover); color: var(--ink); }
+    .drag-handle svg { width: 10px; height: 16px; display: block; }
     /* 发送按钮（输入框右端蓝色圆钮 + 白色箭头） */
     .send-btn {
       flex: none;
@@ -534,6 +526,13 @@
         <div class="reply" id="reply"></div>
         <div id="attachRow" class="attach-row" aria-hidden="true"></div>
         <div class="askrow hit">
+          <div id="dragHandle" class="drag-handle hit" title="拖动对话栏" role="button" aria-label="拖动对话栏">
+            <svg viewBox="0 0 10 16" aria-hidden="true">
+              <circle cx="3" cy="3" r="1.2" fill="currentColor"/><circle cx="7" cy="3" r="1.2" fill="currentColor"/>
+              <circle cx="3" cy="8" r="1.2" fill="currentColor"/><circle cx="7" cy="8" r="1.2" fill="currentColor"/>
+              <circle cx="3" cy="13" r="1.2" fill="currentColor"/><circle cx="7" cy="13" r="1.2" fill="currentColor"/>
+            </svg>
+          </div>
           <button id="addBtn" class="mark hit" title="添加图片（也可直接在屏幕上画圈）">
             <svg viewBox="0 0 24 24"><line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/></svg>
           </button>
@@ -544,12 +543,7 @@
           <div class="mic-btn hit" id="micInline" title="按住说话"><svg viewBox="0 0 24 24"><rect x="9" y="2.5" width="6" height="11" rx="3"/><path d="M5.5 11a6.5 6.5 0 0 0 13 0"/><line x1="12" y1="17.5" x2="12" y2="21"/></svg></div>
           <button class="send-btn hit" id="btnSend" title="发送（Enter）"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M2.7 20.7 21.6 12 2.7 3.3l.1 6.9 13.5 1.8-13.5 1.8-.1 6.9Z"/></svg></button>
         </div>
-        <div id="quickRow">
-          <button class="quick-btn hit" data-q="这是什么">这是什么？</button>
-          <button class="quick-btn hit" data-q="怎么操作这个">怎么操作这个？</button>
-          <button class="quick-btn hit" data-q="打开设置">打开设置</button>
         </div>
-      </div>
     </div>
 
     <!-- 设置面板（morph 长出） -->

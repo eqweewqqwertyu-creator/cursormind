@@ -9,6 +9,11 @@ import { setTrayBusy } from './tray';
 import { getMemoryBrief, recordTask, learnFromTask } from './userMemory';
 import { enabledMcpServers, type McpServer } from './mcpConfig';
 import { syncTaskstrip } from './taskstrip';
+import { getReadyLassos } from './attachments';
+import {
+  isWorkTaskIntent as isWorkTaskIntentPure,
+  isMcpTaskIntent as isMcpTaskIntentPure,
+} from './intentRules';
 
 /**
  * DeepSeek Harness 执行引擎（dsh headless + DeepSeek API）——多 Agent 后台作业版。
@@ -314,6 +319,20 @@ export function listSkillsForPanel(): SkillPanelInfo[] {
   })).sort((a, b) => (a.enabled === b.enabled ? a.name.localeCompare(b.name, 'zh') : a.enabled ? -1 : 1));
 }
 
+/** 路由快照用：已启用技能的轻量摘要（不读正文，避免 TurnSpec 膨胀） */
+export interface SkillBrief {
+  name: string;
+  description: string;
+  keywords: string[];
+}
+
+export function listEnabledSkillBriefs(): SkillBrief[] {
+  const disabled = loadDisabled();
+  return loadSkills()
+    .filter((s) => !disabled.has(s.dir))
+    .map((s) => ({ name: s.name, description: s.description, keywords: s.keywords }));
+}
+
 /** 开关一个技能：写盘 + 失效缓存（下一次任务即生效） */
 export function setSkillEnabled(dir: string, enabled: boolean): void {
   const set = loadDisabled();
@@ -321,6 +340,25 @@ export function setSkillEnabled(dir: string, enabled: boolean): void {
   else set.add(dir);
   saveDisabled(set);
   skillCache = null; // 顺带重扫 SKILL.md：面板里改完技能文件也能即刻生效
+}
+
+/** 把圈选图落到工作区，作为 dsh 任务的文件上下文（模型用 read_image 读取）。 */
+function saveLassoImagesForTask(): string[] {
+  const items = getReadyLassos();
+  if (!items.length) return [];
+  const dir = workspaceDir();
+  const out: string[] = [];
+  items.forEach((it, i) => {
+    const m = /^data:image\/([a-z0-9+.-]+);base64,/i.exec(it.dataUrl || '');
+    if (!m) return;
+    const ext = m[1].toLowerCase().includes('png') ? 'png' : m[1].toLowerCase().includes('webp') ? 'webp' : 'jpg';
+    const file = path.join(dir, `lasso-${Date.now()}-${i + 1}.${ext}`);
+    try {
+      fs.writeFileSync(file, Buffer.from((it.dataUrl || '').slice(m[0].length), 'base64'));
+      out.push(file);
+    } catch { /* 写盘失败忽略 */ }
+  });
+  return out;
 }
 
 /** 拼接技能上下文与任务文本，作为 stdin 任务头（含用户档案摘要） */
@@ -343,6 +381,13 @@ function composeTaskInput(question: string): { task: string; skills: string[] } 
       return `# 技能：${s.name}\n\n${body}`;
     }).join('\n\n---\n\n')}`);
   }
+  const lassoImages = saveLassoImagesForTask();
+  if (lassoImages.length) {
+    parts.push(
+      `【用户圈选的图片】已保存到本机（需要时用 read_image 读取；图里的网址/文字就是用户要打开或搜索的对象）：\n` +
+      lassoImages.map((p) => '- ' + p).join('\n')
+    );
+  }
   parts.push(`【用户任务】\n${question}`);
   return { task: parts.join('\n\n---\n\n'), skills: hits.map(s => s.name) };
 }
@@ -354,8 +399,12 @@ function logEvent(msg: string): void {
 }
 
 /** 任务默认工作目录：桌面下的专属工作目录（用户能直接看到交付物） */
+export function workspaceDirPath(): string {
+  return path.join(app.getPath('desktop'), '灵标工作区');
+}
+
 function workspaceDir(): string {
-  const dir = path.join(app.getPath('desktop'), '灵标工作区');
+  const dir = workspaceDirPath();
   fs.mkdirSync(dir, { recursive: true });
   return dir;
 }
@@ -367,33 +416,17 @@ function killTree(pid: number): void {
   } catch { /* 已退出 */ }
 }
 
-/** 工作任务意图：直接动手类（写/建/生成 + 文件/脚本/代码等宾语）；「教我/怎么」是教学，走视觉引擎 */
-const TASK_RE =
-  /(写|创建|生成|新建|做个|做一份|建立一个|整理|导出|批量)(一个|一份|个|一下)?[^。？！?]{0,24}(脚本|代码|文件|文件夹|目录|程序|网页|页面|html|excel|word|txt|json|csv|md|文档|清单|列表|报告|表格|demo|示例)/i;
-const TEACH_RE = /(教我|怎么教|怎么用|如何|怎么操作|在哪|哪里|是什么|什么意思|什么用)/;
-
+/** 工作任务意图（纯规则在 intentRules.ts；这里保留同名导出供旧调用方使用）。 */
 export function isWorkTaskIntent(t: string): boolean {
-  if (TEACH_RE.test(t)) return false; // 「教我怎么写脚本」→ 视觉引导，不代干
-  return TASK_RE.test(t);
+  return isWorkTaskIntentPure(t);
 }
 
 /**
- * MCP 任务意图：问句里点到某个「已启用」的 MCP 服务器 → 交给后台 dsh 通道。
- *
- * MCP 工具只在 dsh 侧注册（`mcp__<serverName>__*`），视觉教学引擎拿不到；
- * 而 TASK_RE 只认「写/建/生成 + 文件/脚本」这类宾语，「用 blender 做个房子」匹配不到。
- * 教学类问句（教我/在哪/是什么）仍走视觉引擎，除非用户显式说了 MCP。
+ * MCP 任务意图（纯规则在 intentRules.ts）：问句里点到某个「已启用」的 MCP 服务器 → dsh 通道。
+ * 包装函数读取实时启用的服务器，行为与原版一致。
  */
 export function isMcpTaskIntent(t: string): boolean {
-  const servers = enabledMcpServers();
-  if (servers.length === 0) return false;
-  const text = String(t || '');
-  const explicitMcp = /mcp/i.test(text);
-  if (!explicitMcp && TEACH_RE.test(text)) return false;
-  const low = text.toLowerCase();
-  return servers.some((s) => [s.name, s.serverName]
-    .filter((k): k is string => !!k && k.length >= 2)
-    .some((k) => low.includes(k.toLowerCase())));
+  return isMcpTaskIntentPure(t, enabledMcpServers());
 }
 
 function truncate(s: string, n: number): string {
@@ -552,16 +585,21 @@ function syncAll(): void {
 }
 
 /** 派发任务（路由入口，签名与旧单任务版一致）：
- *  立即反馈「后台开工」，任务进列表；有空槽位就开跑，满员则排队。 */
-export function runDshTask(question: string): void {
+ *  立即反馈「后台开工」，任务进列表；有空槽位就开跑，满员则排队。
+ *  opts.turnId 仅用于日志追踪；opts.mcp 由分发器提供时作为超时语义权威。 */
+export function runDshTask(
+  question: string,
+  opts?: { turnId?: string; mcp?: boolean }
+): void {
   if (!process.env.DEEPSEEK_API_KEY) {
     sendCommand({ type: 'bubble', text: '未配置 DeepSeek API Key' });
     return;
   }
   const running = tasks.filter(t => t.status === 'running').length;
   const queued = running >= MAX_RUNNING;
-  // MCP 任务：blender 建模 / AI 网格生成常超过 3 分钟，放宽整体超时（可 env 覆盖）
-  const mcpTask = isMcpTaskIntent(question);
+  // MCP 任务：blender 建模 / AI 网格生成常超过 3 分钟，放宽整体超时（可 env 覆盖）。
+  // 文本命中了已启用服务器就以 MCP 为准，防止分发器漏填/误填 mcp:false 把超时降回 180s。
+  const mcpTask = opts?.mcp === true || isMcpTaskIntent(question);
   const timeoutMs = mcpTask
     ? Number(process.env.CURSORMIND_DSH_MCP_TIMEOUT_MS || 600000)
     : undefined;
@@ -589,8 +627,9 @@ export function runDshTask(question: string): void {
   };
   tasks.push(task);
   syncAll(); // 新任务立即出现在任务条/灵动岛（不必等第一次 tool_call）
-  logEvent('派发 #' + task.id + (queued ? '（排队，' + running + '/' + MAX_RUNNING + ' 满员）' : '')
-    + (task.skills.length ? '' : '') + ': ' + truncate(question, 40));
+  logEvent('派发 #' + task.id + (opts?.turnId ? ' turn=' + opts.turnId : '')
+    + (queued ? '（排队，' + running + '/' + MAX_RUNNING + ' 满员）' : '')
+    + ': ' + truncate(question, 40));
   sendCommand({
     type: 'bubble',
     text: queued ? '收到，排队中：' + task.title : '收到，后台开工：' + task.title,

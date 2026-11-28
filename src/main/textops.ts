@@ -15,6 +15,19 @@ import { sendCtrlCombo, sendKey, VK } from './win-keys';
 import { showTextCard, hideTextCard } from './textcard';
 import { speak } from './tts';
 import { setTrayBusy } from './tray';
+import {
+  extractSearchPaste,
+  extractInputText,
+  isPasteIntent,
+  isPasteClipboardIntent,
+  isPolishIntent,
+  matchBasicOpId,
+} from './textIntents';
+import type { PasteClass } from './textIntents';
+
+// 纯解析函数在 textIntents.ts；这里 re-export 保持旧调用方不变。
+export { extractSearchPaste, extractInputText, isPasteIntent, isPasteClipboardIntent, isPolishIntent };
+export type { PasteClass };
 
 const DEEPSEEK_URL =
   (process.env.DEEPSEEK_API_BASE || 'https://api.deepseek.com') + '/chat/completions';
@@ -198,65 +211,20 @@ function restoreClipboardLater(c: ClipText, currentText: string, delayMs = 8000)
   }, delayMs);
 }
 
-/** 语音「搜索X并粘贴到这」意图：返回搜索词，null = 不命中。
- * 例：「把DeepSeek官网粘贴到这」→ 'DeepSeek官网'；「帮我搜索xxx然后粘贴」→ 'xxx'。
- * 提不出有效搜索词时配合 isPasteClipboardIntent 走「粘贴剪贴板」链路。
- */
-export function extractSearchPaste(text: string): string | null {
-  const t = text.trim().replace(/[。！!？?，,~]+$/g, '');
-  if (!t || !/(粘贴|贴|发|填)/.test(t)) return null;
-  // 头部功能词可叠加（如「帮我搜索」「查一下」）；交替里长词在前避免被短词截断；
-  // 尾部位置词用 + 量词容忍 ASR 重复噪音（「粘贴到此此处」）；「此处/这边」等 ASR 常见转写都在表内
-  const HEAD = '(?:把|帮我|给我|请|搜索|搜一下|搜|查一下|查找|查|查询)*';
-  const TAIL = '(?:这|这里|这儿|此|此处|这边|当前光标|光标处|光标|输入框|文本框|框里|框内|对话框)+$';
-  let m = t.match(new RegExp('^' + HEAD + '(.{1,40}?)(?:给)?(?:粘贴|贴|发|填)(?:到|在|过来)?' + TAIL));
-  let q = m ? m[1].trim() : '';
-  if (!q) {
-    m = t.match(/^(?:把|帮我|给我|请|搜索|搜一下|搜|查一下|查找|查|查询)(.{1,40}?)(?:并|然后|再)?(?:粘贴|贴上?|发|填)$/);
-    q = m ? m[1].trim() : '';
-  }
-  q = q.replace(/^(一下|一个|个)/, '').trim(); // 剥头部残留功能词（「查一下X」→「X」）
-  q = q.replace(/^(?:把|帮我|给我|请|搜索|搜一下|搜|查一下|查找|查|查询)+/, '').trim(); // 剥头部词残留（「帮我搜索X」后半截）
-  const stop = ['一下', '这段', '这句', '这个', '这段话', '这句话', '内容', '结果', '文本', '它', '剪贴板', '粘', '帮', '把', ''];
-  if (!q || stop.includes(q)) return null;
-  return q;
-}
-
-/** 「把X三个字/N个字/这个词粘贴到这」→ 直接输入文字 X（不需搜索），正则快路径。
- * 返回 null 表示不是明确的「文字本身」表述，交给 LLM 分类或搜索链路。
- */
-export function extractInputText(text: string): string | null {
-  const t = text.trim().replace(/[。！!？?，,~]+$/g, '');
-  if (!t || !/(粘贴|贴|发|填|输入|打)/.test(t)) return null;
-  const HEAD = '(?:把|帮我|给我|请|输入|打|搜索)*';
-  const TAIL = '(?:这|这里|这儿|此|此处|这边|当前光标|光标处|光标|输入框|文本框|框里|框内|对话框)+$';
-  let m = t.match(new RegExp('^' + HEAD + '(.{1,60}?)(?:给)?(?:粘贴|贴|发|填|输入|打)(?:到|在|过来|进|进去)?' + TAIL));
-  if (!m) return null;
-  const q = m[1].trim().replace(/^(?:把|帮我|给我|请|输入|打)+/, '').trim();
-  // 「X三个字/这个词/这段文字」等明确指文字本身的表述
-  const wm = q.match(/^(.{1,50}?)(?:这)?(?:一个字|两个字|三个字|四个字|五个字|六个字|七个字|八个字|个字|这几个字|这些字|这个词|这个字|这句话|这段文字)$/);
-  if (wm) return wm[1].trim();
-  return null;
-}
-
-/** 粘贴类模糊意图判定：含粘贴/输入动词且非提问（怎么/如何），才进 LLM 分类 */
-export function isPasteIntent(text: string): boolean {
-  const t = text.trim().replace(/[。！!？?，,~]+$/g, '');
-  if (!t || !/(粘贴|贴|发|填|输入)/.test(t)) return false;
-  const ask = ['怎么', '如何', '为什么', '为啥', '什么是'];
-  return !ask.some((k) => t.includes(k));
-}
-
-interface PasteClassify {
-  kind: 'input' | 'search' | 'clipboard';
-  text?: string;
-  query?: string;
-}
-
-/** LLM 意图分类（qwen-turbo）：粘贴类语音的语义细分，替代正则穷举；失败返回 null 由调用方降级旧正则 */
-export async function classifyPasteIntent(text: string): Promise<PasteClassify | null> {
+/** LLM 意图分类（qwen-plus）：粘贴类语音的语义细分，替代正则穷举；失败返回 null 由调用方降级旧正则。
+ *  阶段 1 起支持可选 AbortSignal / 超时；不传时行为与旧版一致（但仍加默认超时防挂死）。 */
+export async function classifyPasteIntent(
+  text: string,
+  opts?: { signal?: AbortSignal; timeoutMs?: number }
+): Promise<PasteClass | null> {
   const key = process.env.QWEN_API_KEY;
   if (!key) return null;
+  const ac = new AbortController();
+  // 仅在调用方显式给 timeoutMs 时计时：旧链（off 模式）保持与改造前一致的无超时行为。
+  const timeoutMs = opts?.timeoutMs && opts.timeoutMs > 0 ? Math.max(300, Number(opts.timeoutMs)) : 0;
+  const timer: NodeJS.Timeout | null = timeoutMs > 0 ? setTimeout(() => ac.abort('timeout'), timeoutMs) : null;
+  const onAbort = (): void => ac.abort('turn_cancelled');
+  opts?.signal?.addEventListener('abort', onAbort, { once: true });
   try {
     const resp = await fetch(QWEN_TEXT_URL, {
       method: 'POST',
@@ -279,15 +247,19 @@ export async function classifyPasteIntent(text: string): Promise<PasteClassify |
         },
         parameters: { temperature: 0.1 },
       }),
+      signal: ac.signal,
     });
     if (!resp.ok) return null;
     const data = (await resp.json()) as { output?: { text?: string } };
     const raw = (data.output?.text || '').trim().replace(/^```(?:json)?/i, '').replace(/```$/, '').trim();
-    const parsed = JSON.parse(raw) as PasteClassify;
+    const parsed = JSON.parse(raw) as PasteClass;
     if (parsed && (parsed.kind === 'input' || parsed.kind === 'search' || parsed.kind === 'clipboard')) return parsed;
     return null;
   } catch {
     return null;
+  } finally {
+    if (timer) clearTimeout(timer);
+    opts?.signal?.removeEventListener('abort', onAbort);
   }
 }
 
@@ -306,17 +278,6 @@ export async function inputText(text: string): Promise<void> {
   } finally {
     setTrayBusy(false);
   }
-}
-
-/** 「粘贴剪贴板」语音意图：用户只说粘贴没说要搜什么（「帮我粘贴到这」），贴剪贴板现有内容。
- * 含提问词（怎么/如何）时不命中，让它走 Agent 提问链路。
- */
-export function isPasteClipboardIntent(text: string): boolean {
-  const t = text.trim().replace(/[。！!？?，,~]+$/g, '');
-  if (!/(粘贴|贴|发|填)/.test(t)) return false;
-  const ask = ['怎么', '如何', '为什么', '为啥', '什么是'];
-  if (ask.some((k) => t.includes(k))) return false;
-  return /(到这|到这里|这儿|一下|粘贴|贴上)/.test(t);
 }
 
 // ================= 基础编辑操作（产品转向：教学+执行混合型） =================
@@ -380,18 +341,18 @@ export function redoNow(): void {
 
 /** 语音「基础编辑操作」意图匹配：明确指令（复制/删除/全选/撤销/重做）返回对应执行函数。
  * 提问词（怎么/如何）不命中走 Agent；「优化一下这段」等含动作词的长句不被锚定正则误伤。
+ * 判定本身在 textIntents.matchBasicOpId（纯函数，供快路径与评测复用）。
  */
 export function matchBasicOp(text: string): (() => void) | null {
-  const t = text.trim().replace(/[。！!？?，,~]+$/g, '');
-  if (!t) return null;
-  const ask = ['怎么', '如何', '为什么', '为啥', '什么是', '什么意思'];
-  if (ask.some((k) => t.includes(k))) return null;
-  if (/^(?:帮我|请)?(?:复制|拷贝)(?:一下|这段|这个|所选|选中的?|内容|文字)?$/.test(t)) return copySelectionNow;
-  if (/^(?:帮我|请)?(?:删除|删掉|删了|去掉|移除)(?:一下|这段|这个|所选|选中的?|内容|文字|它)?$/.test(t)) return deleteSelectionNow;
-  if (/^(?:帮我|请)?(?:全选|选择全部|选中全部)(?:一下)?$/.test(t)) return selectAllNow;
-  if (/^(?:帮我|请)?(?:撤销|撤回|后退一步|取消上一步|上一步)$/.test(t)) return undoNow;
-  if (/^(?:帮我|请)?(?:重做|恢复上一步)$/.test(t)) return redoNow;
-  return null;
+  const id = matchBasicOpId(text);
+  switch (id) {
+    case 'copy': return copySelectionNow;
+    case 'delete': return deleteSelectionNow;
+    case 'select_all': return selectAllNow;
+    case 'undo': return undoNow;
+    case 'redo': return redoNow;
+    default: return null;
+  }
 }
 
 /** 搜索并粘贴到当前光标：百炼联网搜索（enable_search）→ 写剪贴板 → Ctrl+V → 恢复原剪贴板 */
@@ -462,19 +423,6 @@ async function searchWeb(query: string): Promise<string | null> {
   } catch {
     return null;
   }
-}
-
-/** 语音识别文本是否属于「划选优化」意图（而非提问）。
- * 命中动作词（优化/润色/书面化/改写/精炼等）且不含「怎么/如何/为什么」等提问词，
- * 例：「优化一下这段话」→ true；「怎么优化这段代码」→ false（是教学问题）。
- */
-export function isPolishIntent(text: string): boolean {
-  const t = text.trim();
-  if (!t) return false;
-  const action = ['优化', '润色', '书面化', '改写', '精炼', '改一下', '改这段', '改这句'];
-  if (!action.some((k) => t.includes(k))) return false;
-  const ask = ['怎么', '如何', '为什么', '为啥', '什么是', '什么意思'];
-  return !ask.some((k) => t.includes(k));
 }
 
 /** DeepSeek 判断+润色一体（单次调用）：文字已足够好返回 changed:false，避免两次请求 */

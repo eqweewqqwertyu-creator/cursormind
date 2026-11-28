@@ -27,6 +27,7 @@ export interface IslandTask {
   step: number;
   currentToolLabel: string;
   toolState: BgTaskView['toolState'];
+  skills: string[];
   startedAt: number;
   endedAt: number | null;
   inTok: number;
@@ -53,6 +54,7 @@ export interface IslandHandlers {
   onRemove(id: string): void;
   onClearFinished(): void;
   onOpenPanel(): void;
+  onOpenSettings(): void;
 }
 
 const STAGE_W = 480;
@@ -122,6 +124,19 @@ function refreshAll(): void {
   }, 80);
 }
 
+/** 显示/焦点变化后补几拍刷新：DWM 可能在 show/moveTop 之后才把旧的非客户区帧合成出来。
+ *  只重绘窗口框，不动位置/大小、不抢焦点。 */
+function refreshBurst(): void {
+  if (!win || win.isDestroyed()) return;
+  [0, 60, 180, 420, 900].forEach((ms) => {
+    setTimeout(() => {
+      if (!win || win.isDestroyed()) return;
+      hardenFramelessWindow(win);
+      refreshWindowFrame(win);
+    }, ms);
+  });
+}
+
 function snapshot(): IslandSnapshot {
   return {
     tasks,
@@ -166,6 +181,7 @@ function toIslandTask(v: BgTaskView): IslandTask {
     step: v.step,
     currentToolLabel: v.currentToolLabel || '',
     toolState: v.toolState || '',
+    skills: Array.isArray(v.skills) ? v.skills.slice(0, 3) : [],
     startedAt: v.startedAt,
     endedAt: v.endedAt,
     inTok: v.inTok,
@@ -199,7 +215,7 @@ export function setIslandVoice(phase: IslandVoice, text = ''): void {
   voice = phase;
   voiceText = String(text || '').slice(0, 40);
   if (voiceWatchdog) { clearTimeout(voiceWatchdog); voiceWatchdog = null; }
-  if (phase === 'listening' || phase === 'recognizing') {
+  if (phase !== 'off') {
     const at = phase;
     voiceWatchdog = setTimeout(() => {
       voiceWatchdog = null;
@@ -221,6 +237,7 @@ export function setIslandThinking(on: boolean, text = ''): void {
   thinkingText = String(text || '').slice(0, 60);
   voice = 'off';
   voiceText = '';
+  if (voiceWatchdog) { clearTimeout(voiceWatchdog); voiceWatchdog = null; }
   scheduleSend();
 }
 
@@ -238,7 +255,8 @@ export function showIsland(opts?: { expand?: boolean }): void {
   if (!win.isVisible()) win.showInactive();
   hardenFramelessWindow(win);
   startPolling();
-  win.moveTop();
+  // 不在轮询里 moveTop：moveTop 会让 DWM 重新评估非客户区，可能把旧标题栏帧合成出来
+  refreshBurst();
   sendNow();
   if (opts?.expand) {
     win.webContents.send('island:open');
@@ -398,6 +416,10 @@ function initIpc(): void {
     handlers?.onOpenPanel();
     collapseIsland();
   });
+  ipcMain.on('island:open-settings', () => {
+    handlers?.onOpenSettings();
+    collapseIsland();
+  });
 }
 
 export function createIsland(): BrowserWindow | null {
@@ -452,14 +474,16 @@ export function createIsland(): BrowserWindow | null {
       hardenFramelessWindow(win);
       startPolling();
       refreshAll();
+      refreshBurst();
     });
     win.on('hide', () => {
       stopPolling();
       refreshAll();
     });
-    win.on('focus', () => refreshAll());
+    win.on('focus', () => { refreshAll(); refreshBurst(); });
     win.on('blur', () => {
       refreshAll();
+      refreshBurst();
       if (win && !win.isDestroyed()) win.webContents.send('island:blur');
     });
     win.webContents.on('did-start-loading', () => { rendererReady = false; });
@@ -509,6 +533,7 @@ function startDemoIfNeeded(): void {
     step,
     currentToolLabel: tool,
     toolState: phase === 'working' ? 'run' : phase === 'done' ? 'ok' : '',
+    skills: ['code-writer'],
     startedAt: Date.now() - 42_000,
     endedAt: status === 'running' || status === 'queued' ? null : Date.now() - 4_000,
     inTok: 41_200 + tick * 300,

@@ -13,6 +13,7 @@ import * as crypto from 'crypto';
 import * as fs from 'fs';
 import * as path from 'path';
 import { getPanel } from './panel';
+import { sendCommand } from './overlay';
 
 const TTS_URL = 'https://dashscope.aliyuncs.com/api/v1/services/aigc/multimodal-generation/generation';
 const TTS_MODEL = 'qwen3-tts-flash';
@@ -23,6 +24,12 @@ const FIRST_SEG_MAX = 48;    // 首段上限：首句越短，第一声越早
 const NEXT_SEG_MAX = 72;     // 后续段合并上限
 const MAX_SEGMENTS = 4;
 const SYNTH_TIMEOUT_MS = 8000;
+const STREAM_SAMPLE_RATE = 24000; // 百炼流式 PCM 默认 24k 单声道 16bit
+
+/** 流式 TTS：SSE + response_format=pcm；CURSORMIND_TTS_STREAM=0 可回滚到整段 URL */
+function streamEnabled(): boolean {
+  return process.env.CURSORMIND_TTS_STREAM !== '0';
+}
 const CACHE_MAX_FILES = 300;
 const CACHE_MAX_BYTES = 20 * 1024 * 1024;
 const MEMORY_CACHE_MAX = 80; // 内存只留热点，磁盘才是全量
@@ -52,6 +59,8 @@ let voiceOn = true;
 /** 语音代次：stopSpeech 后，旧代次的合成结果全部丢弃 */
 let speechGen = 0;
 let lastSpeakAt = 0;
+/** 是否正在播报（含尚未出声的合成阶段）；Esc 据此决定“只停语音”还是“退场” */
+let speaking = false;
 let lastSpeakText = '';
 let writesSinceEvict = 0;
 
@@ -102,10 +111,20 @@ export function speak(text: string, opts?: { interrupt?: boolean }): void {
   const segs = splitSpeech(t);
   if (!segs.length) return;
 
+  const wasSpeaking = speaking;
+  speaking = true;
   const gen = speechGen;
   lastSpeakAt = Date.now();
   lastSpeakText = t;
   log('speak chars=' + t.length + ' segs=' + segs.length + ' gen=' + gen);
+
+  // 已经在播上一段时，本轮走 URL 队列（面板会在 PCM 播完后接着播），避免两路流式 PCM 互相叠加。
+  // 单段/多段全部命中缓存时也走旧路径：短确认仍保持 <100ms 的缓存命中。
+  const allCached = segs.every((s) => !!readCache(cacheKey(s)));
+  if (streamEnabled() && !wasSpeaking && !allCached && getPanel()) {
+    void speakStreaming(segs, gen);
+    return;
+  }
 
   // 所有分段同时发起合成；按原顺序 await + 推送，保证面板队列顺序
   const jobs = segs.map((s, i) => synthesizeSegment(s, i));
@@ -123,6 +142,7 @@ export function speak(text: string, opts?: { interrupt?: boolean }): void {
 /** 立即停止当前播放与所有在途合成（新一轮提问 / Ctrl+Alt+N / Esc / 关闭语音） */
 export function stopSpeech(reason: string): void {
   speechGen++;
+  speaking = false;
   const pending = [...controllers];
   controllers.clear();
   inflight.clear();
@@ -133,7 +153,18 @@ export function stopSpeech(reason: string): void {
   if (panel && !panel.isDestroyed()) {
     try { panel.webContents.send('panel:audio-stop'); } catch { /* 忽略 */ }
   }
+  sendCommand({ type: 'audioStop' }); // overlay 上的 PCM 播放也一并停
   log('stop reason=' + reason);
+}
+
+/** 是否正在播报（面板队列播完会调 noteAudioEnded 复位） */
+export function isSpeaking(): boolean {
+  return speaking && Date.now() - lastSpeakAt < 120_000;
+}
+
+/** 面板音频队列播完：允许下一次 Esc 正常退场 */
+export function noteAudioEnded(): void {
+  speaking = false;
 }
 
 /** 面板真正开始播放时上报：记录从 speak() 到出声的端到端延迟 */
@@ -275,6 +306,379 @@ async function synthesize(text: string, signal: AbortSignal): Promise<string | n
   }
 }
 
+// ================= 流式 TTS（SSE PCM） =================
+
+/** 百炼 SSE 流式请求：response_format=pcm 返回裸 PCM16；首块若仍是 WAV 则剥掉 RIFF 头。 */
+async function streamSegment(
+  text: string,
+  onPcm: (pcm: Buffer) => void,
+  signal: AbortSignal
+): Promise<boolean> {
+  const resp = await fetch(TTS_URL, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${key()}`,
+      'X-DashScope-SSE': 'enable',
+    },
+    body: JSON.stringify({
+      model: TTS_MODEL,
+      input: { text },
+      parameters: { voice: TTS_VOICE, response_format: 'pcm', sample_rate: STREAM_SAMPLE_RATE },
+    }),
+    signal,
+  });
+  if (!resp.ok) {
+    log('stream HTTP ' + resp.status);
+    return false;
+  }
+  const reader = resp.body?.getReader();
+  if (!reader) return false;
+  const dec = new TextDecoder();
+  let raw = '';
+  let got = false;
+  while (true) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    raw += dec.decode(value, { stream: true });
+    const lines = raw.split('\n');
+    raw = lines.pop() || '';
+    for (const line of lines) {
+      const s = line.trim();
+      if (!s.startsWith('data:')) continue;
+      const payload = s.slice(5).trim();
+      if (!payload || payload === '[DONE]') continue;
+      try {
+        const j = JSON.parse(payload) as { output?: { audio?: { data?: string } } };
+        const b64 = j.output?.audio?.data;
+        if (typeof b64 === 'string' && b64) {
+          const pcm = pcmPayload(Buffer.from(b64, 'base64'));
+          if (pcm.length) {
+            got = true;
+            onPcm(pcm);
+          }
+        }
+      } catch {
+        // 单个事件解析失败不影响后续块
+      }
+    }
+  }
+  return got;
+}
+
+/** 把 0.32s 的 SSE 小块合并成 ~0.64s 的 WAV 包，减少 <audio> 分块之间的微停顿。 */
+class PcmPacketizer {
+  private pending: Buffer[] = [];
+  private bytes = 0;
+  private sentFirst = false;
+
+  constructor(private onPacket: (pcm: Buffer) => void, private targetBytes = 61440) {}
+
+  push(buf: Buffer): void {
+    if (!buf.length) return;
+    if (!this.sentFirst) {
+      this.sentFirst = true;
+      this.onPacket(buf); // 首块立即发，保首声
+      return;
+    }
+    this.pending.push(buf);
+    this.bytes += buf.length;
+    if (this.bytes >= this.targetBytes) this.flush();
+  }
+
+  flush(): void {
+    if (!this.bytes) return;
+    const pcm = Buffer.concat(this.pending);
+    this.pending = [];
+    this.bytes = 0;
+    this.onPacket(pcm);
+  }
+
+  reset(): void {
+    this.pending = [];
+    this.bytes = 0;
+  }
+}
+
+/** 把裸 PCM16 块包成最小 WAV data URL，交给 <audio> 播放（本机 WebAudio 时钟不推进）。 */
+function wavChunkSrc(pcm: Buffer, sampleRate: number): string {
+  const header = Buffer.alloc(44);
+  header.write('RIFF', 0, 'ascii');
+  header.writeUInt32LE(36 + pcm.length, 4);
+  header.write('WAVE', 8, 'ascii');
+  header.write('fmt ', 12, 'ascii');
+  header.writeUInt32LE(16, 16);
+  header.writeUInt16LE(1, 20);                 // PCM
+  header.writeUInt16LE(1, 22);                 // mono
+  header.writeUInt32LE(sampleRate, 24);
+  header.writeUInt32LE(sampleRate * 2, 28);    // byte rate
+  header.writeUInt16LE(2, 32);                 // block align
+  header.writeUInt16LE(16, 34);                // bits
+  header.write('data', 36, 'ascii');
+  header.writeUInt32LE(pcm.length, 40);
+  return 'data:audio/wav;base64,' + Buffer.concat([header, pcm]).toString('base64');
+}
+
+/** 首块可能带 44 字节 RIFF 头（response_format 未生效时）；剥成裸 PCM。 */
+function pcmPayload(buf: Buffer): Buffer {
+  if (buf.length > 44 && buf.subarray(0, 4).toString('ascii') === 'RIFF' &&
+      buf.subarray(8, 12).toString('ascii') === 'WAVE') {
+    const i = buf.indexOf('data', 12);
+    if (i >= 0 && i + 8 <= buf.length) return buf.subarray(i + 8);
+    return buf.subarray(44);
+  }
+  return buf;
+}
+
+/** 逐段 SSE 合成并推 PCM；失败段回退 URL WAV（面板会在 PCM 队列播完后接上）。 */
+async function speakStreaming(segs: string[], gen: number): Promise<void> {
+  const id = 'pcm-' + gen + '-' + Date.now();
+  const t0 = Date.now();
+  let first = true;
+  let sentPcm = false;
+  let usedFallback = false;
+
+  sendPcmStart(id);
+  const sendPcm = (buf: Buffer): void => {
+    if (gen !== speechGen) return;
+    sentPcm = true;
+    if (first) {
+      first = false;
+      log('stream first +' + (Date.now() - t0) + 'ms segs=' + segs.length);
+    }
+    sendPcmChunk(id, buf);
+  };
+
+  for (let i = 0; i < segs.length; i++) {
+    if (gen !== speechGen) return;
+    const controller = new AbortController();
+    controllers.add(controller);
+    const timer = setTimeout(() => {
+      try { controller.abort('timeout'); } catch { /* 忽略 */ }
+    }, SYNTH_TIMEOUT_MS);
+    try {
+      const ok = await streamSegment(segs[i], sendPcm, controller.signal);
+      if (gen !== speechGen) return;
+      if (!ok) {
+        log('stream seg=' + i + ' failed → url fallback');
+        usedFallback = true;
+        sendPanelStop(); // 停掉不确定的 PCM，再用 URL 兜底
+        for (let j = i; j < segs.length; j++) {
+          const src = await synthesizeSegment(segs[j], j);
+          if (gen !== speechGen) return;
+          if (src) pushAudio(src);
+        }
+        break;
+      }
+      log('stream seg=' + i + ' done +' + (Date.now() - t0) + 'ms chars=' + segs[i].length);
+    } catch (e) {
+      if (gen !== speechGen) return;
+      log('stream error: ' + String(e).slice(0, 120));
+      usedFallback = true;
+      sendPanelStop();
+      for (let j = i; j < segs.length; j++) {
+        const src = await synthesizeSegment(segs[j], j);
+        if (gen !== speechGen) return;
+        if (src) pushAudio(src);
+      }
+      break;
+    } finally {
+      clearTimeout(timer);
+      controllers.delete(controller);
+    }
+  }
+
+  if (gen === speechGen) {
+    if (!usedFallback) sendPcmEnd(id);
+    if (sentPcm) log('stream end +' + (Date.now() - t0) + 'ms');
+  }
+}
+
+// ================= LLM token → 逐句 TTS 的流式发声器 =================
+
+export interface VoiceStreamHandle {
+  /** 追加一段 LLM 文本增量（会自动按句切分并逐句合成） */
+  push(delta: string): void;
+  /** LLM 结束：把残余半句也送出去并收尾 */
+  end(): void;
+  /** 中断（模型转向工具调用 / 新轮次）：停播并清队列 */
+  abort(): void;
+}
+
+/** 在 max 之前找句末；首句用更短的 min/max，后续句更宽松 */
+function findSentenceCut(s: string, min: number, max: number): number {
+  const punct = '。！？!?；;';
+  const limit = Math.min(s.length, max);
+  for (let i = Math.max(0, min - 1); i < limit; i++) {
+    if (punct.includes(s[i]) || s[i] === '\n') return i + 1;
+  }
+  if (s.length < max) return 0;
+  for (let i = max; i > 0; i--) {
+    if ('，,、 ：:'.includes(s[i - 1])) return i;
+  }
+  return max;
+}
+
+class VoiceStream implements VoiceStreamHandle {
+  private gen = speechGen;
+  private id = 'pcm-live-' + Date.now();
+  private queue: string[] = [];
+  private buf = '';
+  private first = true;
+  private closed = false;
+  private running = false;
+  private ended = false;
+  private anyPcm = false;
+  private useUrl = false;
+  private t0 = Date.now();
+  private controllers = new Set<AbortController>();
+
+  constructor() {
+    speaking = true;
+    lastSpeakAt = Date.now();
+    lastSpeakText = '';
+    sendPcmStart(this.id);
+    log('vstream start id=' + this.id + ' gen=' + this.gen);
+  }
+
+  push(delta: string): void {
+    if (this.gen !== speechGen || this.ended) return;
+    this.buf += delta;
+    lastSpeakText = (lastSpeakText + delta).slice(-80);
+    // POINT 标签只会出现在最终话术末尾；出现即丢弃其后内容，避免把坐标念出来
+    const tag = this.buf.indexOf('[POINT:');
+    if (tag >= 0) this.buf = this.buf.slice(0, tag);
+    // 完整代码块不朗读（流式下只处理已闭合的块）
+    this.buf = this.buf.replace(/```[\s\S]*?```/g, '');
+    this.extractSentences();
+    void this.pump();
+  }
+
+  end(): void {
+    if (this.closed || this.ended) return;
+    this.closed = true;
+    const rest = this.buf.trim();
+    this.buf = '';
+    if (rest) this.queue.push(rest);
+    void this.pump();
+  }
+
+  abort(): void {
+    if (this.ended) return;
+    this.ended = true;
+    this.gen = -1;
+    for (const c of this.controllers) {
+      try { c.abort('voice-abort'); } catch { /* 忽略 */ }
+    }
+    this.controllers.clear();
+    this.queue = [];
+    this.buf = '';
+    stopSpeech('voice-stream-abort');
+  }
+
+  private extractSentences(): void {
+    for (;;) {
+      const max = this.first ? 24 : 48;
+      const min = this.first ? 8 : 0;
+      const cut = findSentenceCut(this.buf, min, max);
+      if (cut <= 0) break;
+      const s = this.buf.slice(0, cut).trim();
+      this.buf = this.buf.slice(cut);
+      if (s) {
+        this.queue.push(s);
+        this.first = false;
+      }
+    }
+  }
+
+  private async pump(): Promise<void> {
+    if (this.running) return;
+    if (this.gen !== speechGen) {
+      this.finish();
+      return;
+    }
+    this.running = true;
+    try {
+      while (this.queue.length && this.gen === speechGen && !this.ended) {
+        const s = this.queue.shift()!;
+        await this.streamOne(s);
+      }
+    } finally {
+      this.running = false;
+    }
+    if (this.closed && this.queue.length === 0 && this.gen === speechGen && !this.ended) this.finish();
+  }
+
+  private async streamOne(text: string): Promise<void> {
+    if (this.gen !== speechGen || this.ended) return;
+    if (this.useUrl) {
+      const src = await synthesizeSegment(text, 0);
+      if (this.gen === speechGen && !this.ended && src) pushAudio(src);
+      return;
+    }
+    const controller = new AbortController();
+    this.controllers.add(controller);
+    const timer = setTimeout(() => {
+      try { controller.abort('timeout'); } catch { /* 忽略 */ }
+    }, SYNTH_TIMEOUT_MS);
+    try {
+      const ok = await streamSegment(text, (pcm) => {
+        if (this.gen !== speechGen || this.ended) return;
+        this.anyPcm = true;
+        this.sendPcm(pcm);
+      }, controller.signal);
+      if (this.gen !== speechGen || this.ended) return;
+      if (!ok) {
+        log('vstream seg failed → url fallback: ' + text.slice(0, 20));
+        if (!this.useUrl) sendPanelStop();
+        this.useUrl = true;
+        const src = await synthesizeSegment(text, 0);
+        if (src && this.gen === speechGen && !this.ended) pushAudio(src);
+      }
+    } catch {
+      if (this.gen !== speechGen || this.ended) return;
+      if (!this.useUrl) sendPanelStop();
+      this.useUrl = true;
+      const src = await synthesizeSegment(text, 0);
+      if (src && this.gen === speechGen && !this.ended) pushAudio(src);
+    } finally {
+      clearTimeout(timer);
+      this.controllers.delete(controller);
+    }
+  }
+
+  private sendPcm(buf: Buffer): void {
+    if (!this.anyPcm) log('vstream first +' + (Date.now() - this.t0) + 'ms');
+    sendPcmChunk(this.id, buf);
+  }
+
+  private finish(): void {
+    if (this.ended) return;
+    this.ended = true;
+    sendPcmEnd(this.id);
+    log('vstream end +' + (Date.now() - this.t0) + 'ms');
+  }
+}
+
+/** 创建一个跨句的流式发声器；无 Key/关闭流式时返回 null，由调用方回退普通 speak()。 */
+export function createVoiceStream(): VoiceStreamHandle | null {
+  if (!streamEnabled() || !key() || !voiceOn || !getPanel()) return null;
+  return new VoiceStream();
+}
+
+/** 启动预热点：建立 SSE 连接、暖模型；只合成不播放 */
+export function warmUpStream(): void {
+  if (!streamEnabled() || !key()) return;
+  const controller = new AbortController();
+  const timer = setTimeout(() => {
+    try { controller.abort('timeout'); } catch { /* 忽略 */ }
+  }, 8000);
+  void streamSegment('你好', () => { /* 丢弃预热音频 */ }, controller.signal)
+    .then((ok) => log('stream warm ' + (ok ? 'ok' : 'empty')))
+    .catch(() => log('stream warm failed'))
+    .finally(() => clearTimeout(timer));
+}
+
 /** 兼容裸 base64 / data URL / http(s) URL；裸 base64 按文件头补正确 MIME */
 function normalizeSrc(raw: string): string | null {
   const s = String(raw || '').trim();
@@ -290,10 +694,37 @@ function normalizeSrc(raw: string): string | null {
   }
 }
 
-function pushAudio(src: string): void {
+/** 音频统一走面板 <audio>：面板隐藏但元素照常出声，是改造前已验证可用的播放窗口。 */
+function sendPanelSrc(src: string): void {
   const panel = getPanel();
   if (!panel || panel.isDestroyed()) return;
   try { panel.webContents.send('panel:audio', src); } catch { /* 忽略 */ }
+}
+
+function pushAudio(src: string): void {
+  sendPanelSrc(src);
+}
+
+function sendPanel(channel: string, payload: unknown): void {
+  const panel = getPanel();
+  if (!panel || panel.isDestroyed()) return;
+  try { panel.webContents.send(channel, payload); } catch { /* 忽略 */ }
+}
+
+function sendPcmStart(id: string): void {
+  sendPanel('panel:audio-pcm-start', { id, sampleRate: STREAM_SAMPLE_RATE });
+}
+
+function sendPcmChunk(id: string, pcm: Buffer): void {
+  sendPanel('panel:audio-pcm', { id, pcm: new Uint8Array(pcm), sampleRate: STREAM_SAMPLE_RATE });
+}
+
+function sendPcmEnd(id: string): void {
+  sendPanel('panel:audio-pcm-end', { id });
+}
+
+function sendPanelStop(): void {
+  sendPanel('panel:audio-stop', undefined);
 }
 
 function key(): string {

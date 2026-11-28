@@ -6,7 +6,8 @@
  *         'guide'   教学态 —— 召唤后精灵飞到目标按钮圈住指路
  *   shape: 'ball' | 'capsule' | 'rect'
  *
- * 精灵是 DOM #orb（白底扁平：ball 纯蓝星芒 / capsule 白卡 / rect 蓝环），内部 #wave 画声波；
+ * 精灵是 DOM #orb（白底扁平：ball 纯蓝星芒 / voice 原位竖条音频 / rect 蓝环；
+ * 旧 capsule 白卡保留但语音不再使用），内部 #wave 画声波/竖条；
  * 拖尾画在 #stage canvas 上，气泡是独立白卡 DOM。
  * 中心位置由弹簧积分器逐帧写 transform（不参与 CSS transition）。
  */
@@ -36,8 +37,8 @@
 
   // ---- 常量 ----
   const ORB_R = 11;                 // 星芒半径（直径 22px：四角星角细腰窄，视觉重量 ≈ 16px 圆球，随行不抢镜）
-  const CAPSULE_W = 160, CAPSULE_H = 44; // 语音胶囊不变小（可读性优先：声波+文字是功能件）
-  const FOLLOW_DX = 18, FOLLOW_DY = 18;  // 跟随偏移随球同缩（球小了贴太近会盖住光标热点）
+  const CAPSULE_W = 160, CAPSULE_H = 44; // 旧语音胶囊尺寸（保留回滚；新语音态用 ball + #orb.voice 小图标）
+  const FOLLOW_DX = 24, FOLLOW_DY = 24;  // 跟随偏移：星芒中心在光标右下 24px，离箭头热点更远、不挡点击
   const SPRING_K = 700;             // 弹簧刚度（跟手度：越大越贴手；稳态滞后≈速度×C/K≈5%）
   const SPRING_C = 38;              // 阻尼（惯性/回弹；ζ≈0.72，跟得快又不过冲）
 
@@ -426,6 +427,8 @@
 
   // ---- 语音状态 ----
   let listening = false;
+  let voiceFading = false;    // 语音结束的 260ms 视觉交叉淡化：白底/竖条先留住，星芒淡入后再撤
+  let voiceFadeTimer = 0;
   let audioCtx = null, analyser = null, micStream = null;
   let volSmooth = 0;
 
@@ -448,8 +451,10 @@
   let rideActive = false;           // 圈选手势已激活（正在绕圈）
   let rideSession = false;          // 圈选采集会话中（语音/打字态）：蓝色拖尾只在这期间显示
 
-  // ---- 图片附件浮条（语音胶囊上方；只展示，不可点） ----
+  // ---- 图片附件照片堆（语音态；只展示，不可点） ----
   let attachItems = [];
+  let attachEls = new Map();
+  let lastAttachCount = 0;
   let capturing = false;
   let captureTimer = 0;
   let lastStripKey = '';
@@ -477,6 +482,142 @@
 
   const api = window.cursormind;
 
+  // ================= 语音播放（overlay 始终可见；隐藏面板里的 WebAudio 会被冻结） =================
+  let ttsQueue = [];
+  let ttsPlaying = false;
+  let ttsEndedNotified = false;
+  let ttsStarted = false;
+  const ttsEl = new Audio();
+  ttsEl.preload = 'auto';
+  ttsEl.addEventListener('ended', ttsPlayNext);
+  ttsEl.addEventListener('playing', function () {
+    if (ttsStarted) return; // 一条回答分多个 WAV 包，首声只上报一次
+    ttsStarted = true;
+    if (api && api.audioStarted) api.audioStarted();
+  });
+
+  let ttsCtx = null;
+  let ttsNext = 0;
+  let ttsPcmActive = false;
+  let ttsPcmEnded = true;
+  let ttsPcmStarted = false;
+  let ttsDebugCount = 0;
+  const ttsSources = new Set();
+
+  function ttsNotifyEnded() {
+    if (ttsEndedNotified) return;
+    ttsEndedNotified = true;
+    ttsStarted = false;
+    if (api && api.audioEnded) api.audioEnded();
+  }
+
+  function ttsEnsureCtx() {
+    if (!ttsCtx) {
+      const Ctor = window.AudioContext || window.webkitAudioContext;
+      if (!Ctor) return null;
+      ttsCtx = new Ctor();
+    }
+    if (ttsCtx.state === 'suspended') {
+      ttsCtx.resume().then(function () {
+        if (api && api.audioDebug) api.audioDebug('overlay resume ok state=' + ttsCtx.state);
+      }).catch(function (e) {
+        if (api && api.audioDebug) api.audioDebug('overlay resume fail ' + String(e));
+      });
+    }
+    return ttsCtx;
+  }
+
+  function ttsPcmToFloat(u8) {
+    const samples = Math.floor(u8.byteLength / 2);
+    const out = new Float32Array(samples);
+    const view = new DataView(u8.buffer, u8.byteOffset, u8.byteLength);
+    for (let i = 0; i < samples; i++) out[i] = view.getInt16(i * 2, true) / 32768;
+    return out;
+  }
+
+  function ttsMaybeFinishPcm() {
+    if (ttsSources.size > 0) return;
+    ttsPcmActive = false;
+    ttsPcmStarted = false;
+    if (ttsQueue.length > 0) {
+      ttsPlayNext();
+      return;
+    }
+    ttsNotifyEnded();
+  }
+
+  function ttsPushPcm(data, sampleRate) {
+    if (!data || !data.length) return;
+    const ctx = ttsEnsureCtx();
+    if (!ctx) return;
+    const u8 = data instanceof Uint8Array ? data : new Uint8Array(data);
+    const f32 = ttsPcmToFloat(u8);
+    if (!f32.length) return;
+    if (ttsDebugCount < 3 && api && api.audioDebug) {
+      let sum = 0;
+      for (let i = 0; i < f32.length; i++) sum += f32[i] * f32[i];
+      api.audioDebug('overlay ctx=' + ctx.state + ' sr=' + (sampleRate || 24000) + ' bytes=' + u8.length +
+        ' rms=' + Math.sqrt(sum / f32.length).toFixed(4) + ' t=' + ctx.currentTime.toFixed(2));
+      ttsDebugCount++;
+    }
+    const rate = sampleRate || 24000;
+    const buf = ctx.createBuffer(1, f32.length, rate);
+    buf.copyToChannel(f32, 0);
+    const src = ctx.createBufferSource();
+    src.buffer = buf;
+    src.connect(ctx.destination);
+    const now = ctx.currentTime;
+    if (ttsNext < now + 0.12) ttsNext = now + 0.12;
+    src.start(ttsNext);
+    ttsNext += buf.duration;
+    ttsPcmActive = true;
+    ttsPcmEnded = false;
+    ttsEndedNotified = false;
+    ttsSources.add(src);
+    if (!ttsPcmStarted) {
+      ttsPcmStarted = true;
+      if (api && api.audioStarted) api.audioStarted();
+    }
+    src.onended = function () {
+      ttsSources.delete(src);
+      if (ttsSources.size === 0 && ttsPcmEnded) ttsMaybeFinishPcm();
+    };
+  }
+
+  function ttsEndPcm() {
+    ttsPcmEnded = true;
+    if (ttsSources.size === 0) ttsMaybeFinishPcm();
+  }
+
+  function ttsStopAll() {
+    ttsQueue = [];
+    ttsPlaying = false;
+    ttsStarted = false;
+    ttsEndedNotified = true; // 主动停止不触发“播完”
+    ttsSources.forEach(function (s) { try { s.stop(); } catch (_) {} });
+    ttsSources.clear();
+    ttsPcmActive = false;
+    ttsPcmEnded = true;
+    ttsPcmStarted = false;
+    ttsNext = ttsCtx ? ttsCtx.currentTime : 0;
+    try { ttsEl.pause(); } catch (_) {}
+    ttsEl.removeAttribute('src');
+    try { ttsEl.load(); } catch (_) {}
+  }
+
+  function ttsPlayNext() {
+    if (ttsPcmActive) return;
+    if (ttsQueue.length === 0) {
+      ttsPlaying = false;
+      ttsNotifyEnded();
+      return;
+    }
+    ttsPlaying = true;
+    ttsEndedNotified = false;
+    ttsEl.src = ttsQueue.shift();
+    ttsEl.play().catch(function () { ttsPlaying = false; });
+  }
+
   // ================= 指令 =================
   if (api) {
     api.onCommand(function (cmd) {
@@ -502,6 +643,27 @@
         case 'attachments': onAttachments(cmd.items); break;    // 附件快照（语音浮条）
         case 'captureMode': setCaptureMode(!!cmd.on); break;    // 实时截图兜底：隐藏整层
         case 'warmCapture': document.body.classList.toggle('warm-capture', !!cmd.on); break;
+        case 'audioSrc':
+          if (cmd.src) {
+            ttsQueue.push(cmd.src);
+            if (ttsQueue.length > 200) ttsQueue = ttsQueue.slice(-200);
+            if (!ttsPlaying && !ttsPcmActive) ttsPlayNext();
+          }
+          break;
+        case 'audioPcmStart':
+          ttsPcmEnded = false;
+          ttsEndedNotified = false;
+          ttsDebugCount = 0;
+          break;
+        case 'audioPcm':
+          ttsPushPcm(cmd.pcm, cmd.sampleRate);
+          break;
+        case 'audioPcmEnd':
+          ttsEndPcm();
+          break;
+        case 'audioStop':
+          ttsStopAll();
+          break;
         case 'cursorConfig': applyCursorConfig(cmd); break;
       }
     });
@@ -1065,21 +1227,51 @@
     if (api && api.pointerRideStopped) api.pointerRideStopped();
   }
 
-  // ================= 图片附件浮条（语音态，只展示） =================
+  // ================= 图片附件照片堆（语音态，只展示） =================
   function renderAttachStrip() {
     if (!attachStrip) return;
-    attachStrip.textContent = '';
-    for (const a of attachItems) {
-      const d = document.createElement('div');
-      d.className = 'astrip-thumb' + (a.status === 'pending' ? ' pending' : '');
-      if (a.status !== 'pending' && a.thumbDataUrl) {
-        const img = document.createElement('img');
-        img.src = a.thumbDataUrl;
-        img.alt = '';
-        d.appendChild(img);
+    const nextIds = new Set(attachItems.map(function (a) { return a.id; }));
+    // 删掉已经不存在的照片
+    attachEls.forEach(function (el, id) {
+      if (!nextIds.has(id)) {
+        el.remove();
+        attachEls.delete(id);
       }
+    });
+
+    const grow = attachItems.length > lastAttachCount;
+    for (let i = 0; i < attachItems.length; i++) {
+      const a = attachItems[i];
+      let d = attachEls.get(a.id);
+      const isNew = grow && i === attachItems.length - 1;
+      if (!d) {
+        d = document.createElement('div');
+        d.className = 'astrip-thumb';
+        attachEls.set(a.id, d);
+        if (isNew) d.classList.add('is-new');
+      }
+      d.classList.toggle('pending', a.status === 'pending');
+      d.classList.toggle('is-new', isNew);
+
+      if (a.status !== 'pending' && a.thumbDataUrl) {
+        let img = d.querySelector('img');
+        if (!img) {
+          img = document.createElement('img');
+          img.alt = '';
+          d.appendChild(img);
+        }
+        if (img.getAttribute('src') !== a.thumbDataUrl) img.setAttribute('src', a.thumbDataUrl);
+      } else {
+        const img = d.querySelector('img');
+        if (img) img.remove();
+      }
+
+      // 复用同一个元素并重新 append 调整顺序：nth-last-child 变化会触发 transform 过渡，
+      // 新加的照片滑入最上面，旧照片往后退成露边的下一张。
       attachStrip.appendChild(d);
     }
+
+    lastAttachCount = attachItems.length;
     lastStripKey = '';
   }
 
@@ -1109,7 +1301,7 @@
     }
   }
 
-  /** 浮条跟随语音胶囊：默认在上方，顶部空间不足翻到下方；中心对齐、屏内 clamp */
+  /** 照片堆跟随语音小图标：默认在上方，顶部空间不足翻到下方；中心对齐、屏内 clamp */
   function updateAttachStrip() {
     if (!attachStrip) return;
     const show = !!(listening && orbVisible && attachItems.length > 0 && !capturing);
@@ -1120,14 +1312,14 @@
       }
       return;
     }
-    const n = attachItems.length;
-    const w = n * 44 + (n - 1) * 6 + 8;
-    const h = 52;
-    let top = py - CAPSULE_H / 2 - h - 10;
-    if (top < 8) top = py + CAPSULE_H / 2 + 10;
+    // 照片堆是固定 84×84 的舞台，照片在内部绝对定位叠放；不再按张数横向铺开
+    const w = 84;
+    const h = 84;
+    let top = py - ORB_R - h - 12;
+    if (top < 8) top = py + ORB_R + 12;
     const left = Math.max(w / 2 + 8, Math.min(window.innerWidth - w / 2 - 8, px));
     if (!attachStrip.classList.contains('show')) attachStrip.classList.add('show');
-    const key = n + ':' + left.toFixed(1) + ':' + top.toFixed(1);
+    const key = attachItems.length + ':' + left.toFixed(1) + ':' + top.toFixed(1);
     if (key !== lastStripKey) {
       attachStrip.style.transform = 'translate3d(' + left.toFixed(1) + 'px,' + top.toFixed(1) + 'px,0) translateX(-50%)';
       lastStripKey = key;
@@ -1169,12 +1361,39 @@
     else startListening();
   }
 
+  /** 语音结束的视觉交叉淡化：
+   *  白底和竖条先留 260ms，星芒同时淡入；最后再摘 voice 白底并清画布，
+   *  避免「星芒先透明、竖条先清空」造成中间一小段完全消失的断层。 */
+  function beginVoiceFadeOut() {
+    if (!orb.classList.contains('voice')) return;
+    voiceFading = true;
+    orb.classList.add('voice-out');
+    if (voiceFadeTimer) clearTimeout(voiceFadeTimer);
+    voiceFadeTimer = setTimeout(function () {
+      voiceFadeTimer = 0;
+      voiceFading = false;
+      orb.classList.remove('voice-out');
+      orb.classList.remove('voice');
+      sizeWave(); // 去掉 1px 边框后恢复 22px 画布
+      if (wave.width && wave.height) {
+        wctx.clearRect(0, 0, wave.width, wave.height);
+        waveClean = true;
+      }
+    }, 260);
+  }
+
   async function startListening() {
     listening = true;
-    // 光标 UI 小样：不显示语音胶囊，光标本体 + 辉光就是语音态
-    setShape(CURSOR_GLOW_ONLY ? 'ball' : 'capsule');
+    if (voiceFadeTimer) { clearTimeout(voiceFadeTimer); voiceFadeTimer = 0; }
+    voiceFading = false;
+    orb.classList.remove('voice-out');
+    volSmooth = 0;
+    // 语音态不再膨胀成胶囊：星芒原位变身为小型竖条音频可视化（#wave 在 22px 球内画 bars）
+    setShape('ball');
+    orb.classList.add('voice');
+    sizeWave(); // 语音态多了 1px 边框，重测 20px 内容区的画布
     setCursorFX('listen'); // 光标动效：流光扩散接管指针，鼠标在听
-    // 语音态也跟随：胶囊贴鼠标右下（大间距，不盖光标/圈画区）；不再停原地
+    // 语音态也跟随：小图标贴鼠标右下，不盖光标/圈画区
     mode = 'follow';
     guideState = 'idle';
     if (sttEl) sttEl.textContent = '在听…说完再按一次提交';
@@ -1188,6 +1407,7 @@
   function finishListening() {
     if (!listening) return;
     listening = false;
+    beginVoiceFadeOut();
     setCursorFX('idle'); // 光标先回保底（识别过渡期用户可正常用鼠标）
     if (mediaRec && mediaRec.state === 'recording') {
       mediaRec.onstop = function () {
@@ -1210,6 +1430,7 @@
   function abortListening() {
     if (!listening) return; // 幂等护栏：非录音态不动形状，避免误碰指路透镜等状态
     listening = false;
+    beginVoiceFadeOut();
     setCursorFX('idle'); // 中止：光标回保底
     if (mediaRec && mediaRec.state === 'recording') {
       mediaRec.onstop = null;
@@ -1272,12 +1493,13 @@
     }).catch(function () { cb(''); });
   }
 
-  /** 百炼 ASR 识别结果：胶囊显示后提交 Agent 链路，随后回球 */
+  /** 百炼 ASR 识别结果：提交 Agent 链路，随后回球（语音态不再显示胶囊） */
   function onAsrResult(text) {
     const t = String(text || '').trim();
     if (sttEl) sttEl.textContent = t ? '收到：' + t : '没听到，再试一次';
     if (t && api && api.submitVoice) api.submitVoice(t);
     setTimeout(function () {
+      beginVoiceFadeOut();
       setShape('ball');
       if (sttEl) sttEl.textContent = '';
     }, 900);
@@ -1367,6 +1589,8 @@
   function drawWave(now) {
     if (wave.width === 0 || wave.height === 0) return;
     if (!listening) {
+      // 语音结束的交叉淡化期间保留最后一帧竖条，由 CSS 淡出；不要先清空造成断层
+      if (voiceFading) return;
       // 非语音态：只在需要时清一次，避免每帧清小画布触发无谓重绘
       if (!waveClean) {
         wctx.clearRect(0, 0, wave.width, wave.height);
@@ -1379,6 +1603,11 @@
     // 光标 UI 小样：语音胶囊隐藏，声波画布不画，但音量仍要更新给辉光用
     if (CURSOR_GLOW_ONLY) {
       if (!waveClean) { wctx.clearRect(0, 0, wave.width, wave.height); waveClean = true; }
+      return;
+    }
+    // 语音态：星芒原位的小型竖条音频可视化（22px 球内 5 根 bars，随音量缩放）
+    if (orb.classList.contains('voice')) {
+      drawVoiceBars(now);
       return;
     }
     waveClean = false;
@@ -1403,6 +1632,36 @@
       wctx.lineWidth = 1.3 * dpr;
       wctx.lineCap = 'round';
       wctx.stroke();
+    }
+  }
+
+  /** 语音态小图标：5 根竖向音频条，高度随 volSmooth 缩放（安静也有微呼吸） */
+  function drawVoiceBars(now) {
+    waveClean = false;
+    const dpr = window.devicePixelRatio || 1;
+    const W = wave.width, H = wave.height;
+    if (W <= 1 || H <= 1) return;
+    wctx.clearRect(0, 0, W, H);
+    const N = 5;
+    const gap = 2.2 * dpr;
+    const bw = 2.2 * dpr;
+    const total = N * bw + (N - 1) * gap;
+    const x0 = (W - total) / 2;
+    const midY = H / 2;
+    const vol = Math.max(0, Math.min(1, volSmooth));
+    const maxH = H * 0.78;
+    for (let i = 0; i < N; i++) {
+      const phase = now * 0.006 + i * 0.9;
+      const env = 0.55 + 0.45 * Math.abs(Math.sin(phase));
+      const h = Math.max(2.4 * dpr, maxH * (0.16 + 0.84 * vol) * env);
+      const x = x0 + i * (bw + gap);
+      const y = midY - h / 2;
+      const r = bw / 2;
+      wctx.beginPath();
+      if (typeof wctx.roundRect === 'function') wctx.roundRect(x, y, bw, h, r);
+      else wctx.rect(x, y, bw, h);
+      wctx.fillStyle = i === N - 1 ? 'rgba(47,91,234,0.62)' : 'rgba(47,91,234,0.95)';
+      wctx.fill();
     }
   }
 

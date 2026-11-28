@@ -17,6 +17,7 @@ import { isCaptureDisabled } from './screenshot';
 import { sendCommand } from './overlay';
 import { speak } from './tts';
 import { setTrayBusy } from './tray';
+import { LASSO_QUESTION_RE } from './textIntents';
 
 const logFile = path.join(__dirname, '..', '..', '.temp', 'hotkey.log');
 function lassoLog(msg: string): void {
@@ -105,7 +106,7 @@ export function hasLasso(): boolean {
 }
 
 /** 圈指代命中（问题里提到圈/这/那/它 等指代词——有圈时短指代默认指向圈内） */
-const LASSO_QUESTION_RE = /(圈|这块|这个|这里|里面|区域内|选的|划的|那是|那是啥|它是|它是什么|那个东西|该区域)/;
+// LASSO_QUESTION_RE 已移到 textIntents.ts（纯函数层），lasso 与快路径共用同一份。
 
 /**
  * 路由入口（routeVoice 最前）：有活跃圈选且问题指向圈 → 裁图问答。

@@ -12,6 +12,10 @@
 #   - 点击事件追加到 ${EventFile}（主进程轮询读取）
 #   - tooltip / 图标状态由主进程写入 ${StateFile}（本脚本轮询）
 
+# 单实例：启动器 WMI 拉起和主进程 spawnSidecar 可能同时启动，只保留一个托盘旁车
+$mutex = New-Object System.Threading.Mutex($false, 'CursorMindTraySidecar')
+if (-not $mutex.WaitOne(0)) { exit 0 }
+
 Add-Type -AssemblyName System.Windows.Forms
 Add-Type -AssemblyName System.Drawing
 

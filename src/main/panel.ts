@@ -46,6 +46,8 @@ export function createPanel(): BrowserWindow {
       contextIsolation: true,
       nodeIntegration: false,
       sandbox: true,
+      // 隐藏面板也要持续播放 TTS；默认后台节流会让 <audio> 静音/暂停
+      backgroundThrottling: false,
     },
   });
 
@@ -83,6 +85,23 @@ export function createPanel(): BrowserWindow {
       if ([x, y, w, h].every((n) => Number.isFinite(n)) && w > 0 && h > 0) out.push({ x, y, width: w, height: h });
     }
     hitRects = out;
+  });
+
+  // 对话栏拖动：按「光标 - pointerdown 偏移」移动窗口；拖动期间保持可交互
+  ipcMain.on('panel:drag', (_e, offset: unknown) => {
+    if (!panel || panel.isDestroyed()) return;
+    const o = (offset || {}) as { x?: number; y?: number };
+    panelDragging = true;
+    setPanelIgnore(false);
+    const p = screen.getCursorScreenPoint();
+    panel.setPosition(
+      Math.round(p.x - (typeof o.x === 'number' ? o.x : 0)),
+      Math.round(p.y - (typeof o.y === 'number' ? o.y : 0))
+    );
+  });
+  ipcMain.on('panel:drag-end', () => {
+    panelDragging = false;
+    pollHit();
   });
 
   // 兼容旧渲染层：forward 只在旧通道上使用，新逻辑不依赖它
@@ -142,6 +161,7 @@ interface HitRect { x: number; y: number; width: number; height: number }
 let hitRects: HitRect[] = [];
 let hitTimer: NodeJS.Timeout | null = null;
 let ignoringNow = true;
+let panelDragging = false; // 对话栏拖动期间强制可交互，避免窗口跟随光标时被命中轮询切回穿透
 
 function setPanelIgnore(ignore: boolean): void {
   const w = panel;
@@ -154,6 +174,10 @@ function setPanelIgnore(ignore: boolean): void {
 function pollHit(): void {
   const w = panel;
   if (!w || w.isDestroyed() || !w.isVisible()) { stopHitPolling(); return; }
+  if (panelDragging) {
+    setPanelIgnore(false);
+    return;
+  }
   const p = screen.getCursorScreenPoint();
   const b = w.getBounds();
   const lx = p.x - b.x;
@@ -176,6 +200,7 @@ function stopHitPolling(): void {
   if (hitTimer) { clearInterval(hitTimer); hitTimer = null; }
   hitRects = [];
   ignoringNow = true;
+  panelDragging = false;
   if (panel && !panel.isDestroyed()) panel.setIgnoreMouseEvents(true);
 }
 
@@ -242,9 +267,9 @@ function movePanelNearCursor(): void {
   try {
     const cursor = screen.getCursorScreenPoint();
     const [winW, winH] = panel.getSize();
-    // 打字卡 460×116 贴光标右下 16px；贴边时翻到左/上侧，再夹到工作区。
+    // 打字卡 460×74（只剩输入行）贴光标右下 16px；贴边时翻到左/上侧，再夹到工作区。
     // 窗口本身是 620×760 的透明舞台，允许部分移出屏幕，只要卡在屏幕内即可。
-    const CARD_W = 460, CARD_H = 116, PAD = 8, GAP = 16;
+    const CARD_W = 460, CARD_H = 74, PAD = 8, GAP = 16;
     const wa = screen.getDisplayNearestPoint(cursor).workArea;
     let cardLeft = cursor.x + GAP;
     if (cardLeft + CARD_W > wa.x + wa.width - PAD) cardLeft = cursor.x - GAP - CARD_W;

@@ -2,22 +2,23 @@ import { app, BrowserWindow, globalShortcut, ipcMain, session, Notification, cli
 import * as fs from 'fs';
 import * as path from 'path';
 import { createOverlay, sendCommand, setOrbVisible, isOrbVisible, refreshOverlayFrame, markOverlayReady } from './overlay';
-import { createPanel, openSettingsPanel, openSearchPanel, getPanel } from './panel';
+import { createPanel, openSettingsPanel, openSearchPanel, hidePanel, getPanel } from './panel';
 import { Brain } from './brain';
 import { features } from './features-data';
-import { setVoice, stopSpeech, noteAudioStarted, warmUpTtsCache } from './tts';
-import { textPolish, pasteFromClipboard, setAutoReplace, isPolishIntent, extractSearchPaste, searchAndPaste, extractInputText, inputText, isPasteIntent, classifyPasteIntent, copySelectionNow, deleteSelectionNow, selectAllNow, undoNow, redoNow, matchBasicOp } from './textops';
+import { setVoice, stopSpeech, speak, noteAudioStarted, noteAudioEnded, isSpeaking, warmUpTtsCache, warmUpStream } from './tts';
+import { textPolish, pasteFromClipboard, setAutoReplace, searchAndPaste, inputText, classifyPasteIntent, copySelectionNow, deleteSelectionNow, selectAllNow, undoNow, redoNow } from './textops';
 import { consumeReplaceAction, cancelReplaceAction } from './textcard';
 import { isTildeDown } from './win-keys';
 import { installMouseTrail, uninstallMouseTrail } from './win-mouse';
 import { installTildeHook, uninstallTildeHook, isTildeHookReady } from './key-hook';
-import { tryLasso, clearLasso, finishStroke, computeStrokeRect, cancelLassoAnswer } from './lasso';
+import { tryLasso, clearLasso, finishStroke, computeStrokeRect, cancelLassoAnswer, hasLasso } from './lasso';
 import { startPointerRide, stopPointerRide, getPointerRideMode, isPointerRideActive, ackPointerRideStopped } from './pointerRide';
 import * as attachments from './attachments';
+import * as tableEdit from './tableEdit';
 import { clearFrame, warmFrame } from './frameCache';
 import { prefetchScreen } from './screenPrefetch';
 import { closeHelper, prewarmHelper } from './helper-client';
-import { runDshTask, isWorkTaskIntent, isMcpTaskIntent, cancelBgTask, removeBgTask, clearDoneBgTasks, viewBgTaskResult, cancelAllBgTasks, listSkillsForPanel, setSkillEnabled, skillsRootPath, getBgTasks, setBgTaskListener } from './dshRunner';
+import { runDshTask, cancelBgTask, removeBgTask, clearDoneBgTasks, viewBgTaskResult, cancelAllBgTasks, listSkillsForPanel, setSkillEnabled, skillsRootPath, getBgTasks, setBgTaskListener, workspaceDirPath } from './dshRunner';
 import { saveHotwords } from './hotwords';
 import { createTaskStrip, setTaskstripHandlers, showTaskStrip, destroyTaskStrip } from './taskstrip';
 import { createIsland, destroyIsland, setIslandHandlers, setIslandVoice, setIslandThinking, syncIslandTasks, showIsland, collapseIsland } from './island';
@@ -28,6 +29,10 @@ import { transcribe } from './asr';
 import { initTray, setTrayBusy } from './tray';
 import { createBoard, toggleBoard, showBoard, destroyBoard, startBoardReminderLoop } from './board';
 import { loadMcp, getMcp, saveMcp, mcpConfigPath } from './mcpConfig';
+import { routeTurn, decideTurn } from './router';
+import { beginTurn, buildTurnSpec, cancelActiveTurn, resetTurnHistory } from './turnContext';
+import { getRouterConfig } from './routerConfig';
+import type { ExecutionContext } from './routerTypes';
 
 /** 读取项目根目录的 .env（避免把 key 写死在代码里） */
 function loadEnv(): void {
@@ -58,10 +63,19 @@ loadEnv();
 // 可用 CURSORMIND_HWACCEL=0 强制软件渲染。
 if (process.env.CURSORMIND_HWACCEL === '0') app.disableHardwareAcceleration();
 app.commandLine.appendSwitch('disable-features', 'CalculateNativeWinOcclusion');
+// 面板是隐藏/非聚焦窗口，Chromium 默认会挂起 WebAudio/媒体；显式放行自动播放与后台媒体
+app.commandLine.appendSwitch('autoplay-policy', 'no-user-gesture-required');
+app.commandLine.appendSwitch('disable-background-media-suspend');
+app.commandLine.appendSwitch('disable-renderer-backgrounding');
 
 // 同步热键日志（console.log 重定向到文件有缓冲，会骗人）
 const logFile = path.join(__dirname, '..', '..', '.temp', 'hotkey.log');
 try { fs.writeFileSync(logFile, ''); } catch { /* 忽略 */ }
+try {
+  fs.appendFileSync(logFile, '[boot] env router=' + (process.env.CURSORMIND_LLM_ROUTER || '-') +
+    ' shadow=' + (process.env.CURSORMIND_ROUTER_SHADOW || '-') +
+    ' test=' + (process.env.CURSORMIND_ROUTER_TEST || '-') + '\n');
+} catch { /* 忽略 */ }
 // 启动/崩溃诊断：主进程异常、渲染进程消失、子进程消失都同步落盘
 process.on('uncaughtException', (e) => {
   try { fs.appendFileSync(logFile, '[crash] uncaught: ' + ((e && (e.stack || e.message)) || String(e)) + '\n'); } catch { /* 忽略 */ }
@@ -141,6 +155,7 @@ app.whenReady().then(() => {
         onRemove: removeBgTask,
         onClearFinished: clearDoneBgTasks,
         onOpenPanel: () => { collapseIsland(); openSearchPanel(); },
+        onOpenSettings: () => { collapseIsland(); openSettingsPanel(); },
       });
       setBgTaskListener(syncIslandTasks);
       syncIslandTasks(getBgTasks());
@@ -179,10 +194,102 @@ app.whenReady().then(() => {
 
   brain = new Brain(features);
 
+  // 意图分发层的能力执行器：集中注入现有业务函数，避免 router/capabilities 反向依赖 index。
+  const execCtx: ExecutionContext = {
+    imageQa: async (q, source) => {
+      setIslandThinking(true, q.slice(0, 20) || '看图');
+      try {
+        return await attachments.ask(q, source);
+      } finally {
+        setIslandThinking(false);
+      }
+    },
+    tableEdit: (instruction, turn, signal) => tableEdit.run(instruction, turn, signal),
+    polish: () => textPolish('polish', true),
+    basicOp: async (op) => {
+      switch (op) {
+        case 'copy': await copySelectionNow(); break;
+        case 'delete': await deleteSelectionNow(); break;
+        case 'select_all': selectAllNow(); break;
+        case 'undo':
+          if (tableEdit.hasUndo()) await tableEdit.undoLast();
+          else undoNow();
+          break;
+        case 'redo': redoNow(); break;
+      }
+    },
+    inputText: (text) => inputText(text),
+    paste: () => pasteFromClipboard(),
+    searchPaste: (query) => searchAndPaste(query),
+    desktopTask: (task, opts) => {
+      setIslandVoice('off');
+      setIslandThinking(false);
+      runDshTask(task, { turnId: opts.turnId, mcp: opts.mcp });
+    },
+    screenGuide: async (q, _opts) => {
+      setIslandThinking(true, q.slice(0, 20) || '看屏幕找…');
+      try {
+        await brain.ask(q);
+      } finally {
+        setIslandThinking(false);
+      }
+    },
+    clarify: (text) => {
+      sendCommand({ type: 'bubble', text });
+      speak(text);
+    },
+    classifyPaste: (text, signal) => classifyPasteIntent(text, { signal }),
+    lassoQa: (q) => tryLasso(q),
+    lassoAvailable: () => hasLasso(),
+    clipboardHasText: () => {
+      try { return clipboard.readText().trim().length > 0; } catch { return false; }
+    },
+    workspacePath: () => workspaceDirPath(),
+  };
+
+  // 路由自检：CURSORMIND_ROUTER_TEST=1 时轮询 .temp/router-ask.txt，
+  // 用当前现场构建 TurnSpec 调 decideTurn（只判不执行），结果写 .temp/router-last.json。
+  if (process.env.CURSORMIND_ROUTER_TEST === '1') {
+    const askFile = path.join(__dirname, '..', '..', '.temp', 'router-ask.txt');
+    const outFile = path.join(__dirname, '..', '..', '.temp', 'router-last.json');
+    fs.appendFileSync(logFile, '[router-test] 等待 .temp/router-ask.txt（只判不执行）\n');
+    let busy = false;
+    const timer = setInterval(() => {
+      if (busy) return;
+      try {
+        if (!fs.existsSync(askFile)) return;
+        const q = fs.readFileSync(askFile, 'utf-8').trim();
+        fs.unlinkSync(askFile);
+        if (!q) return;
+        busy = true;
+        const handle = beginTurn();
+        const spec = buildTurnSpec(handle, 'typing', q);
+        void decideTurn(spec, execCtx, getRouterConfig(), handle.signal)
+          .then((out) => fs.writeFileSync(outFile, JSON.stringify({ q, out }, null, 2), 'utf-8'))
+          .catch((e) => fs.writeFileSync(outFile, JSON.stringify({ q, error: String(e) }, null, 2), 'utf-8'))
+          .finally(() => { busy = false; });
+      } catch {
+        // 文件竞争/坏文件：下一拍重试
+      }
+    }, 500);
+    setTimeout(() => clearInterval(timer), 180_000);
+  }
+
   // 托盘：任务栏状态区常驻；左键召唤、右键菜单（含设置）；busy 时橙弧旋转暗示正在跑
   initTray({
-    onSummon: () => { setIslandVoice('off'); setIslandThinking(false); brain.invoke(); },
-    onNewChat: () => { attachments.clear('新对话'); brain.newConversation(); },
+    onSummon: () => {
+      cancelActiveTurn('summon');
+      resetTurnHistory();
+      setIslandVoice('off');
+      setIslandThinking(false);
+      brain.invoke();
+    },
+    onNewChat: () => {
+      cancelActiveTurn('new-chat');
+      resetTurnHistory();
+      attachments.clear('新对话');
+      brain.newConversation();
+    },
     onDemo: () => brain.testFly(),
     onSettings: () => openSettingsPanel(),
     onBoard: () => showBoard(),
@@ -192,27 +299,54 @@ app.whenReady().then(() => {
 
   // 召唤（精灵飞入 + 提问面板） / 退场；Esc 清圈选与面板——后台任务独立作业，不受 Esc 影响
   // （后台任务取消走任务条列表，避免误触丢活）
-  globalShortcut.register('Escape', () => {
+  // 指路环还在且语音仍在播时，第一次 Esc 只停语音/收面板，保留指路环；
+// 语音结束后再按 Esc 直接退场（避免“按两次都退不掉”）。
+  function handleDismiss(reason: 'esc' | 'dismiss'): void {
+    const tag = reason === 'esc' ? 'Esc' : 'sprite:dismiss';
+    const guideActive = brain.hasActiveGuide();
+    const speakingNow = isSpeaking();
+    fs.appendFileSync(logFile, '[hotkey] ' + tag + ' state guide=' + guideActive + ' speaking=' + speakingNow + '\n');
+    if (guideActive && speakingNow) {
+      stopSpeech('esc-mute');
+      hidePanel();
+      void stopPointerRide();
+      setIslandVoice('off');
+      setIslandThinking(false);
+      collapseIsland();
+      fs.appendFileSync(logFile, '[hotkey] ' + tag + ': 收面板/停语音，保留指路（再按 Esc 退场）\n');
+      return;
+    }
+    fs.appendFileSync(logFile, '[hotkey] ' + tag + ' → cancel guide\n');
+    cancelActiveTurn(reason);
+    resetTurnHistory();
     attachments.cancelAsk();
-    attachments.clear('Esc');
-    clearLasso('Esc');
+    attachments.clear(reason === 'esc' ? 'Esc' : '退场');
+    clearLasso(reason === 'esc' ? 'Esc' : '退场');
     void stopPointerRide(); // 语音态中途退出：停采集并清理墨迹
     setIslandVoice('off');
     setIslandThinking(false);
     collapseIsland();
     brain.cancel();
+  }
+
+  globalShortcut.register('Escape', () => {
+    handleDismiss('esc');
   });
   // 连续引导："我做完了这一步，继续"（Clicky 的语音入口等价物：全局可用）
   const okN = globalShortcut.register('Control+Alt+K', () => {
     fs.appendFileSync(logFile, '[hotkey] Ctrl+Alt+K pressed\n');
+    cancelActiveTurn('next-step');
     void brain.nextStep();
   });
   const okN2 = globalShortcut.register('Control+Alt+N', () => {
     fs.appendFileSync(logFile, '[hotkey] Ctrl+Alt+N pressed\n');
+    cancelActiveTurn('next-step');
     void brain.nextStep();
   });
   const okE2 = globalShortcut.register('Control+Alt+E', () => {
     fs.appendFileSync(logFile, '[hotkey] Ctrl+Alt+E pressed\n');
+    cancelActiveTurn('invoke');
+    resetTurnHistory();
     setIslandVoice('off');
     setIslandThinking(false);
     try { brain.invoke(); } catch (e) { fs.appendFileSync(logFile, '[hotkey] invoke error: ' + String(e) + '\n'); }
@@ -221,6 +355,7 @@ app.whenReady().then(() => {
   // globalShortcut 只有按下事件，短/长按靠 GetAsyncKeyState 轮询物理键态区分。
   let tildeWatch = false;
   let lastTildeTap = 0;      // 上一次短按松开的时间戳（双击判定用）
+  let lastTapHandledAt = 0;  // 同一次按键去重（旁车轮询 + 主进程兜底轮询可能各报一次）
   const DOUBLE_TAP_MS = 400; // 双击判定窗口
 
   // 预热帧采集：**必须等短/长按判定完成后再做**，否则桌面截图会拖慢 25ms 轮询，
@@ -248,11 +383,16 @@ app.whenReady().then(() => {
 
   function handleTildeTap(): void {
     const now = Date.now();
+    // 同一次物理按键可能被旁车钩子和主进程兜底轮询各报一次：120ms 内视为重复，
+    // 不能当作双击（双击窗口 400ms；真实双击通常 >150ms）。
+    if (now - lastTapHandledAt < 120) return;
+    lastTapHandledAt = now;
     if (now - lastTildeTap <= DOUBLE_TAP_MS) {
       // 双击：第一击已触发（或将触发）语音态，先取消未执行的 UI，再走下一步引导
       lastTildeTap = 0;
       tildeUiToken++;
       fs.appendFileSync(logFile, '[hotkey] ~ double-tap → nextStep\n');
+      cancelActiveTurn('next-step');
       setIslandVoice('off');
       setIslandThinking(true, '继续下一步');
       void stopPointerRide();
@@ -261,6 +401,7 @@ app.whenReady().then(() => {
       return;
     }
     lastTildeTap = now;
+    cancelActiveTurn('voice-start');
     // 开始录音前先停掉正在播的语音：一是避免旧回答继续拖，二是防止 TTS 声音被麦克风录进去
     stopSpeech('voice-start');
     // 语音快捷键必须立即响应：**不做预热截图**。预热约 0.5s，会吞掉双击的 400ms 窗口，
@@ -278,6 +419,7 @@ app.whenReady().then(() => {
 
   function handleTildeLong(): void {
     lastTildeTap = 0; // 长按中断双击序列
+    cancelActiveTurn('typing-start');
     fs.appendFileSync(logFile, '[hotkey] ~ long-press → typing\n');
     setIslandVoice('off');
     setIslandThinking(false);
@@ -311,7 +453,7 @@ app.whenReady().then(() => {
   };
   let lastShortcutAt = 0;
   const okTilde = globalShortcut.register('`', () => {
-    // 与轮询旁车去重：旁车 down 已记 lastShortcutAt 时忽略（避免语音被开/关双触发）
+    // 与低级钩子去重：钩子 down 已记 lastShortcutAt 时忽略（避免语音被开/关双触发）
     if (Date.now() - lastShortcutAt < 300) return;
     lastShortcutAt = Date.now();
     fs.appendFileSync(logFile, '[hotkey] ~ pressed\n');
@@ -320,8 +462,8 @@ app.whenReady().then(() => {
   // `~` 的检测策略（2026-11-27 实测结论）：
   //  - 本机 globalShortcut/RegisterHotKey 对 `~` 注册成功但不触发；
   //  - 低级键盘钩子（Electron+koffi / 独立 node / C# 消息泵）在本机都收不到按键回调；
-  //  - Electron 主进程里直接 GetAsyncKeyState 恒为 0，但**独立 node 子进程**能稳定读到 → 主方案。
-  // hook 客户端现在是一个独立 node 轮询旁车（helper/tilde-poll.js，见 key-hook.ts）。
+  //  - `~` 由独立 C# 低级键盘钩子（CursorMindHook.exe）捕获并吞掉，事件写文件；
+  //    客户端见 key-hook.ts。
   let hookLongTimer: NodeJS.Timeout | null = null;
   let hookLongFired = false;
   const wantHook = process.env.CURSORMIND_KEYHOOK !== '0';
@@ -346,18 +488,26 @@ app.whenReady().then(() => {
       hookLongFired = false;
     }
   );
-  fs.appendFileSync(logFile, '[hotkey] tilde hook=' + hookOk + ' (轮询旁车)\n');
-  // 轮询旁车就绪后注销 ` 全局热键：物理 ~ 若同时命中 RegisterHotKey，会和旁车双触发（语音开了又关）
+  fs.appendFileSync(logFile, '[hotkey] tilde hook=' + hookOk + ' (低级钩子)\n');
+  // 低级钩子就绪后注销 ` 全局热键：物理 ~ 若同时命中 RegisterHotKey，会和钩子双触发（语音开了又关）
   setTimeout(() => {
     if (!isTildeHookReady()) return;
     globalShortcut.unregister('`');
-    fs.appendFileSync(logFile, '[hotkey] 轮询旁车就绪 → 注销 ~ 全局热键\n');
+    fs.appendFileSync(logFile, '[hotkey] 低级钩子就绪 → 注销 ~ 全局热键\n');
   }, 1500);
   // 兜底轮询（主进程内；本机实测恒为 0，留着是为了换机器/换环境时仍可用）
   {
     let tildeWasDown = false;
     let lastPolledAt = 0;
-    setInterval(() => {
+    let pollTicks = 0;
+    const tildePoller = setInterval(() => {
+      // 旁车已就绪 → 停掉主进程兜底轮询：两路同时检测会把一次单击判成双击，
+      // 语音刚开就被 nextStep 取消（本机 2026-11-28 实测）。
+      if (++pollTicks % 10 === 0 && isTildeHookReady()) {
+        clearInterval(tildePoller);
+        fs.appendFileSync(logFile, '[hotkey] 低级钩子就绪 → 停止主进程轮询兜底\n');
+        return;
+      }
       const down = isTildeDown();
       if (down && !tildeWasDown) {
         const now = Date.now();
@@ -436,6 +586,8 @@ app.whenReady().then(() => {
 
   // 提问面板：重置对话（清空上下文与附件，开始新对话；不影响后台作业）
   ipcMain.on('panel:reset', () => {
+    cancelActiveTurn('reset');
+    resetTurnHistory();
     attachments.cancelAsk();
     attachments.clear('重置');
     void stopPointerRide();
@@ -455,8 +607,20 @@ app.whenReady().then(() => {
     setVoice(!!v);
   });
   // 面板真正出声：记录端到端首声延迟（排查看 .temp/hotkey.log 的 [tts] play-start）
-  ipcMain.on('panel:audio-started', () => {
+  ipcMain.on('panel:audio-started', (e) => {
     noteAudioStarted();
+    try {
+      const wc = e.sender;
+      fs.appendFileSync(logFile, '[audio-state] muted=' + wc.isAudioMuted() +
+        ' audible=' + wc.isCurrentlyAudible() + ' url=' + wc.getURL() + '\n');
+    } catch { /* 忽略 */ }
+  });
+  ipcMain.on('panel:audio-ended', () => {
+    noteAudioEnded();
+  });
+  // 面板音频诊断（WebAudio 状态 / PCM RMS），排查无声用
+  ipcMain.on('panel:audio-debug', (_e, msg: unknown) => {
+    try { fs.appendFileSync(logFile, '[panel-audio] ' + String(msg || '') + '\n'); } catch { /* 忽略 */ }
   });
 
   // 划选优化：自动替换开关（设置面板；关 = 卡片确认模式）
@@ -503,6 +667,10 @@ app.whenReady().then(() => {
     cancelLassoAnswer();     // 作废在途圈选 VQA（回滚链路同样不串台）
     const t = text.trim();
     if (!t && !attachments.hasAny()) return;
+
+    // 新轮次句柄：取消上一轮还在分发/执行的路由，并给本轮的模型调用提供 AbortSignal
+    const handle = beginTurn();
+    brain.abortInFlight(); // 旧视觉 Agent 循环作废（保留历史）；新路由若接管也不会被旧回答串台
     setIslandVoice('off');
     setIslandThinking(false);
     const hadAttach = attachments.hasAny();
@@ -512,96 +680,19 @@ app.whenReady().then(() => {
     if (hadAttach && !attachments.hasReady()) {
       sendCommand({ type: 'bubble', text: '图片没准备好，再圈一次' });
       attachments.endAsk();
+      handle.cancel('no-ready-attachment');
       return;
     }
     if (!t && !attachments.hasReady()) {
       attachments.endAsk();
+      handle.cancel('empty-question');
       return;
     }
     try {
-      await routeVoice(t, source);
+      const spec = buildTurnSpec(handle, source, t);
+      await routeTurn(spec, execCtx, handle.signal);
     } finally {
       attachments.endAsk();
-    }
-  }
-
-  async function routeVoice(t: string, source: 'voice' | 'typing'): Promise<void> {
-    const tag = '[' + source + ']';
-    // 有图片附件：问题 + 所有图片一起问多模态模型（优先于文本指令/旧圈选 VQA）
-    if (attachments.hasReady()) {
-      fs.appendFileSync(logFile, tag + ' 路由到附件问答 images=' + attachments.readyCount() + '\n');
-      setIslandThinking(true, t.slice(0, 20) || '看图');
-      try {
-        await attachments.ask(t, source);
-      } finally {
-        setIslandThinking(false);
-      }
-      return;
-    }
-    // 无附件时才保留旧圈选兜底（CURSORMIND_ATTACH=0 回滚路径/异常）
-    if (tryLasso(t)) {
-      fs.appendFileSync(logFile, tag + ' 路由到圈选问答: ' + t.slice(0, 40) + '\n');
-      return;
-    }
-    if (isPolishIntent(t)) {
-      fs.appendFileSync(logFile, tag + ' 路由到划选优化: ' + t.slice(0, 40) + '\n');
-      void textPolish('polish', true);
-      return;
-    }
-    // 基础编辑操作（复制/删除/全选/撤销/重做）：明确指令零延迟直接执行
-    const basicOp = matchBasicOp(t);
-    if (basicOp) {
-      fs.appendFileSync(logFile, tag + ' 路由到基础操作: ' + t.slice(0, 40) + '\n');
-      void basicOp();
-      return;
-    }
-    const directText = extractInputText(t);
-    if (directText) {
-      fs.appendFileSync(logFile, tag + ' 路由到输入文字: ' + t.slice(0, 40) + '\n');
-      void inputText(directText);
-      return;
-    }
-    if (isPasteIntent(t)) {
-      fs.appendFileSync(logFile, '[voice] 粘贴类意图，LLM 分类中: ' + t.slice(0, 40) + '\n');
-      const c = await classifyPasteIntent(t);
-      if (c && c.kind === 'input' && c.text) {
-        fs.appendFileSync(logFile, tag + ' LLM→输入文字: ' + c.text.slice(0, 30) + '\n');
-        void inputText(c.text);
-        return;
-      }
-      if (c && c.kind === 'search' && c.query) {
-        fs.appendFileSync(logFile, tag + ' LLM→搜索粘贴: ' + c.query.slice(0, 30) + '\n');
-        void searchAndPaste(c.query);
-        return;
-      }
-      if (c && c.kind === 'clipboard') {
-        fs.appendFileSync(logFile, tag + ' LLM→粘贴剪贴板\n');
-        void pasteFromClipboard();
-        return;
-      }
-      // LLM 不可用/无法判断 → 降级：旧正则兜底，再不行贴剪贴板
-      const sq = extractSearchPaste(t);
-      if (sq) {
-        fs.appendFileSync(logFile, tag + ' LLM失败，正则降级→搜索粘贴: ' + sq.slice(0, 30) + '\n');
-        void searchAndPaste(sq);
-      } else {
-        fs.appendFileSync(logFile, tag + ' LLM失败，降级→粘贴剪贴板\n');
-        void pasteFromClipboard();
-      }
-      return;
-    }
-    // DeepSeek Harness 执行通道：写脚本/建文件/生成代码这类「帮我干」直接交给 dsh 引擎交付；
-    // 点到已启用 MCP 服务器（如「用 blender 建个模型」）同样走这里——MCP 工具只注册在 dsh 侧
-    if (isWorkTaskIntent(t) || isMcpTaskIntent(t)) {
-      fs.appendFileSync(logFile, tag + ' 路由到 DeepSeek harness: ' + t.slice(0, 40) + '\n');
-      void runDshTask(t);
-      return;
-    }
-    setIslandThinking(true, t.slice(0, 20) || '看屏幕找…');
-    try {
-      await brain.ask(t);
-    } finally {
-      setIslandThinking(false);
     }
   }
 
@@ -665,12 +756,7 @@ app.whenReady().then(() => {
     fs.appendFileSync(logFile, '[renderer] ' + String(msg) + '\n');
   });
   ipcMain.on('sprite:dismiss', () => {
-    attachments.cancelAsk();
-    attachments.clear('退场');
-    setIslandVoice('off');
-    setIslandThinking(false);
-    collapseIsland();
-    brain.cancel();
+    handleDismiss('dismiss');
   });
 
   // 自检模式：CURSORMIND_TEST=1 时启动后自动演示飞行 + 圈 + 气泡
@@ -683,6 +769,20 @@ app.whenReady().then(() => {
     setTimeout(() => {
       void runDshTask('写个脚本 codex-demo.js，输出「通道验证OK」，然后运行验证。');
     }, 3000);
+  }
+  // 流式 TTS 自检：CURSORMIND_TTS_TEST=1 时启动后自动说一句（验证 SSE PCM + WebAudio）
+  if (process.env.CURSORMIND_TTS_TEST === '1') {
+    setTimeout(() => {
+      try { fs.appendFileSync(logFile, '[tts-test] speak streaming\n'); } catch { /* 忽略 */ }
+      speak('这是灵标流式语音的实时测试，用来确认音频块能够正常播放。');
+    }, 6000);
+  }
+  // Agent 流式自检：CURSORMIND_AGENT_STREAM_TEST=1 时自动问一句，验证 LLM token → 逐句 TTS
+  if (process.env.CURSORMIND_AGENT_STREAM_TEST === '1') {
+    setTimeout(() => {
+      try { fs.appendFileSync(logFile, '[agent-test] ask streaming\n'); } catch { /* 忽略 */ }
+      void brain.ask('请帮我找一下当前窗口右上角的关闭按钮在哪里。');
+    }, 7000);
   }
   // 视觉链路自检：CURSORMIND_VISION_TEST=1 时自动提一个指路问题（验证 vision-exp 主脑 + 本地眼睛）
   if (process.env.CURSORMIND_VISION_TEST === '1') {
@@ -721,6 +821,7 @@ app.whenReady().then(() => {
   // 语音短句预热：5s 后后台合成常用短确认（只写缓存不播放），首次使用也能接近零延迟
   setTimeout(() => {
     try { warmUpTtsCache(); } catch { /* 预热失败不影响主链路 */ }
+    try { warmUpStream(); } catch { /* 流式预热失败不影响主链路 */ }
   }, 5000);
 
   // 启动预热：先拉起本地 helper；截屏预热默认关闭（CURSORMIND_WARMUP=1 才开）。
